@@ -193,12 +193,17 @@ def divider(draw, y, gap=44):
     return y + gap
 
 
-def footer(draw, left_text, right_text=""):
-    """页脚：左说明 + 右时间戳，四页统一贴底。"""
+def footer(draw, left_text, right_text="", left_fill=None, left_font_size=28):
+    """页脚：左说明 + 右时间戳，四页统一贴底。
+
+    left_fill / left_font_size 用于把警示文字放进页脚行（不另占正文位置，
+    避风险：正文底部本来就没有第二行空间）。
+    """
     f = load_font(28, "regular")
+    lf = load_font(left_font_size, "regular") if left_font_size != 28 else f
     fy = H - 78
     draw.line([(MARGIN, fy), (W - MARGIN, fy)], fill=RULE, width=2)
-    draw.text((MARGIN, fy + 22), left_text, font=f, fill=INK_SOFT)
+    draw.text((MARGIN, fy + 22), left_text, font=lf, fill=left_fill or INK_SOFT)
     if right_text:
         w = text_w(draw, right_text, f)
         draw.text((W - MARGIN - w, fy + 22), right_text, font=f, fill=INK_SOFT)

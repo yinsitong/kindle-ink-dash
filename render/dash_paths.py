@@ -14,8 +14,11 @@
     data/ 已被 .gitignore 排除，配置不会进版本库。
 """
 
+import json
 import os
 import shutil
+import subprocess
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
@@ -107,6 +110,50 @@ def error_text(e):
     if "unable to open database" in low or "sqlite" in low:
         return "本地数据库不可读"
     return "数据源不可用"
+
+
+def _clip(text, limit=120):
+    """把命令输出压成一行，供日志与屏幕提示截取。"""
+    return " ".join((text or "").split())[:limit]
+
+
+def lark_json(args, timeout=90, retries=2):
+    """跑 lark-cli 子命令并解析 JSON；返回 (data, err)。
+
+    为什么需要它：飞书 CLI 在 token 刷新窗口或网络抖动时，会把提示文字
+    写进 stdout 而不是 JSON（或直接非零退出）。原来的写法只做 json.loads，
+    一旦命中就笼统报「数据源返回异常」，既看不出原因也无法恢复。
+    这里做两件事：隔 2 秒重试一次（refresh 通常很快完成），以及把真实
+    输出摘要带进 err，便于事后定位。
+    """
+    cmd = [LARK_CLI] + list(args)
+    env = {**os.environ,
+           "PATH": os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.bun/bin")}
+    last = "数据源不可用"
+    for attempt in range(max(1, retries)):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            last = f"超时（{timeout} 秒）"
+        except Exception as e:
+            last = error_text(e)
+        else:
+            if r.returncode != 0:
+                last = f"CLI 退出码 {r.returncode}（{_clip(r.stderr or r.stdout)}）"
+            else:
+                try:
+                    data = json.loads(r.stdout)
+                except json.JSONDecodeError:
+                    last = f"返回的不是 JSON（{_clip(r.stdout)}）"
+                else:
+                    if isinstance(data, dict) and data.get("ok") is False:
+                        last = f"接口拒绝（{_clip(json.dumps(data.get('error') or {}))}）"
+                    else:
+                        return data, None
+        if attempt + 1 < max(1, retries):
+            time.sleep(2)
+    return None, last
 
 
 def page(name):

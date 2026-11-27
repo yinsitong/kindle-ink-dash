@@ -226,7 +226,7 @@ alone misjudges a wallpaper overlay as healthy (measured: 21836 dark pixels).
 Also: **`/var` is a 64MB tmpfs**. When it fills up, `dd` and `eips` fail *silently*.
 `launch.sh` truncates logs over 300 lines and clears screen-grab leftovers at start.
 
-## Six gotchas
+## Seven gotchas
 
 1. **The Kindle's IP drifts.** A long-powered-off device loses its DHCP lease.
    `bin/kindle_ip.py` degrades gracefully: ARP by MAC → probe historical IPs →
@@ -244,6 +244,25 @@ Also: **`/var` is a 64MB tmpfs**. When it fills up, `dd` and `eips` fail *silent
 6. **Do not verify the screen with `eips -k`.** It dumps 16bpp raw data, not a viewable
    image. Use `dd if=/dev/fb0 bs=1088 count=1448` and read it as
    `(1448, 1088)[:, :1072]`.
+7. **A momentary data-source failure can waste a whole page.** When the Lark CLI is
+   mid-token-refresh or the network hiccups, it prints a notice on stdout instead of
+   JSON (or exits non-zero). A plain `json.loads` turned that into a vague
+   `数据源返回异常` and painted it over the body — the schedule page's "tomorrow" row
+   got covered and the todo page silently lost half its items.
+
+   Three layers now (`lark_json` in `render/dash_paths.py`): retry once after 2 s;
+   surface the real CLI output in the log while the screen shows a short reason; and
+   fall back to the last good snapshot (`data/.schedule-cache.json`,
+   `data/.todo-cache.json`) with the timestamp in the footer. Stale beats blank.
+
+   Two timeout lessons: the Apple Calendar AppleScript measures **60–100 s**
+   (Calendar.app cold start plus full index), so the old 90 s limit fired at random —
+   now 180 s, with 420 s allotted to the schedule page in `render_all.py`; and a
+   degraded run writes `data/.schedule-degraded` so the scheduler retries on the next
+   tick instead of waiting out the 15-minute cache.
+
+   The error line also moved into the footer: there are only 20 px between the body
+   and the footer rule, so any extra line overlaps text.
 
 ## Visual spec
 

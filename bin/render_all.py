@@ -76,20 +76,25 @@ def load_env():
         log(f"warn: read .env failed: {e}")
 
 
-def run_page(script, out_name, extra_args=None):
+def run_page(script, out_name, extra_args=None, timeout=180):
     """跑一个渲染脚本；返回 True/False。"""
     out = os.path.join(PAGES, out_name)
     cmd = [PYTHON, os.path.join(RENDER, script), "--out", out]
     if extra_args:
         cmd.extend(extra_args)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180,
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                            cwd=ROOT, env=os.environ.copy())
+        # stderr 里的 ⚠ 是数据源降级提示：成功也要记，不然事后无从排查
+        warn = " ".join((r.stderr or "").split())[:200]
         if r.returncode == 0:
             msg = (r.stdout or "").strip().splitlines()
-            log(f"ok {out_name}: {msg[-1] if msg else ''}")
+            log(f"ok {out_name}: {msg[-1] if msg else ''}" + (f" | {warn}" if warn else ""))
             return True
-        log(f"fail {out_name} rc={r.returncode}: {(r.stderr or '')[:200]}")
+        log(f"fail {out_name} rc={r.returncode}: {warn}")
+        return False
+    except subprocess.TimeoutExpired:
+        log(f"error {out_name}: 超时（>{timeout}s）")
         return False
     except Exception as e:
         log(f"error {out_name}: {e}")
@@ -107,11 +112,16 @@ def main():
     run_page("render_todo.py", "03-todo.png")
     run_page("render_timeline.py", "04-timeline.png")
 
-    # 日程页 15 分钟内不重刷：它较慢且变化不大
+    # 日程页 15 分钟内不重刷：它较慢且变化不大。
+    # 但上一次曾降级（数据源失败）时不再等 15 分钟，下一次立刻重试。
     sched = os.path.join(PAGES, "02-schedule.png")
-    stale = (not os.path.exists(sched)) or (time.time() - os.path.getmtime(sched) > 900)
+    stale_flag = os.path.join(DATA, ".schedule-degraded")
+    degraded = os.path.exists(stale_flag)
+    stale = (not os.path.exists(sched)) or degraded or \
+        (time.time() - os.path.getmtime(sched) > 900)
     if stale:
-        run_page("render_schedule.py", "02-schedule.png")
+        # Apple 日历实测 60–75s，两路回退超时合计可能超 3 分钟
+        run_page("render_schedule.py", "02-schedule.png", timeout=420)
 
     return 0
 

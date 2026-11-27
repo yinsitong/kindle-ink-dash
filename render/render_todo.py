@@ -13,7 +13,7 @@ import sys
 from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dash_paths import PAGES, LARK_CLI, error_text  # noqa: E402
+from dash_paths import PAGES, DATA, lark_json, error_text  # noqa: E402
 from dash_style import (
     W, H, MARGIN, BG, INK, INK_MID, INK_SOFT, CHIP, RULE, TRACK, FILL,
     new_canvas, load_font, draw_header, draw_chip, section_header,
@@ -25,18 +25,46 @@ PLANNING_DB = (os.environ.get("PROMA_PLANNING_DB")
 TOTAL_PAGES = 4
 PAGE_NO = 3
 SOON_DAYS = 3
+TASK_CACHE = os.path.join(DATA, ".todo-cache.json")
+
+
+def save_cache(tasks):
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        with open(TASK_CACHE, "w", encoding="utf-8") as f:
+            json.dump({"ts": datetime.now().isoformat(timespec="minutes"),
+                       "tasks": [{"title": t["title"],
+                                  "due": t["due"].isoformat() if t["due"] else None}
+                                 for t in tasks]}, f)
+    except OSError:
+        pass
+
+
+def load_cache():
+    """失败兜底用：飞书瞬时不可用时，不要突然把整块待办从屏上抹掉。"""
+    try:
+        with open(TASK_CACHE, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return [], ""
+    tasks = []
+    for t in data.get("tasks") or []:
+        due = None
+        if t.get("due"):
+            try:
+                due = datetime.fromisoformat(t["due"])
+            except ValueError:
+                pass
+        tasks.append({"title": t.get("title", ""), "due": due, "src": "飞书"})
+    return tasks, (data.get("ts") or "")[11:16]
 
 
 def fetch_lark_tasks():
-    """飞书任务 → [{title, due(datetime|None)}]，只取未完成"""
+    """飞书任务 → [{title, due(datetime|None)}]，只取未完成。"""
+    data, err = lark_json(["task", "+get-my-tasks", "--format", "json"], timeout=120)
+    if err:
+        return [], f"飞书{err}"
     try:
-        r = subprocess.run(
-            [LARK_CLI, "task", "+get-my-tasks", "--format", "json"],
-            capture_output=True, text=True, timeout=120,
-            env={**os.environ,
-                  "PATH": os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.bun/bin")},
-        )
-        data = json.loads(r.stdout)
         tasks = []
         for item in (data.get("data") or {}).get("items") or []:
             if item.get("completed"):
@@ -99,6 +127,15 @@ def classify(tasks):
 def render(out_path):
     lark, err_l = fetch_lark_tasks()
     proma, err_p = fetch_proma_todos()
+
+    if err_l:
+        cached, ts = load_cache()
+        if cached:
+            lark = cached
+            err_l = f"飞书读取失败（用 {ts} 数据）"
+    elif lark:
+        save_cache(lark)
+
     errors = [e for e in (err_l, err_p) if e]
     overdue, soon, rest = classify(lark + proma)
 
@@ -197,9 +234,13 @@ def render(out_path):
         msg = "全部搞定 🎉"
         d.text(((W - text_w(d, msg, f_big)) / 2, y + 120), msg, font=f_big, fill=INK_SOFT)
 
-    footer(d, "飞书任务 + Proma 待办", now.strftime("%H:%M"))
+    ts = now.strftime("%H:%M")
     if errors:
-        d.text((MARGIN, H - 128), "⚠ " + "；".join(errors)[:40], font=f_small, fill=INK)
+        room = W - MARGIN * 2 - text_w(d, ts, f_small) - 24
+        foot_left = fit_text("⚠ " + "；".join(errors), room, f_small)
+        footer(d, foot_left, ts, left_fill=INK)
+    else:
+        footer(d, "飞书任务 + Proma 待办", ts)
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     img.save(out_path, optimize=True)
