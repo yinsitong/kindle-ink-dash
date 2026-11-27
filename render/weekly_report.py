@@ -19,7 +19,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-from dash_paths import TIMELOG, REPORTS, PAGES, LARK_CLI  # noqa: E402
+from dash_paths import TIMELOG, REPORTS, PAGES, LARK_CLI, runtime_env  # noqa: E402
 LOGDIR = TIMELOG
 REPORT_DIR = REPORTS
 
@@ -317,9 +317,7 @@ def push_lark(text):
     r = subprocess.run(
         [LARK_CLI, "im", "+messages-send", "--chat-id", CHAT_ID,
          "--text", text],
-        capture_output=True, text=True, timeout=60,
-        env={**os.environ,
-              "PATH": os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.bun/bin")},
+        capture_output=True, text=True, timeout=60, env=runtime_env(),
     )
     if r.returncode != 0:
         print(f"⚠ 飞书推送失败: {r.stderr[:200]}", file=sys.stderr)

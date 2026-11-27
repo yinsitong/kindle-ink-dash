@@ -31,7 +31,7 @@ from datetime import datetime, timedelta
 
 from dash_paths import TIMELOG, REPORTS, PAGES  # noqa: E402
 LOGDIR = TIMELOG
-from dash_paths import LARK_CLI  # noqa: E402
+from dash_paths import LARK_CLI, runtime_env  # noqa: E402
 MEETING_KEYWORDS = ("会议", "开会", "评审", "例会", "沟通")
 # 摘要里需要剥掉的开头词（长词优先匹配）与截断标记
 STRIP_HEAD = ("音频围绕", "视频围绕", "音频同步了", "音频明确", "视频明确",
@@ -41,7 +41,8 @@ CUT_MARKS = ("相关内容", "展开沟通", "展开", "，", ",", "。", "；",
 
 
 def run(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    # runtime_env() 补齐 PATH：lark-cli 是 node 脚本，launchd 环境默认找不到 node
+    r = subprocess.run(cmd, capture_output=True, text=True, env=runtime_env())
     if r.returncode != 0:
         raise RuntimeError(f"命令失败: {' '.join(cmd)}\n{r.stderr[:400]}")
     return r.stdout

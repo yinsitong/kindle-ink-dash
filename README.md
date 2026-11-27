@@ -149,12 +149,17 @@ Mac 端                                                    Kindle 端
 | 四页渲染（基础） | Python 3 + Pillow | — |
 | 日程页 | [飞书 CLI](https://github.com/larksuite/cli) `lark-cli` + macOS 日历权限 | 只显示 Apple 日历部分 |
 | 待办页 | `lark-cli` + `~/.proma/planning.db`（可选） | 只显示能读到的那一路 |
-| 额度页 | 一个提供 `query_deepseek` / `query_kimi` 的模块 | 该页显示 N/A，其余三页正常 |
+| 额度页 | 一个提供 `query_deepseek` / `query_kimi` 的模块（`QUOTA_MODULE_DIR`）+ 含 API key 的 `.env`（`PROMATEST_WS`） | 该页保持上一张图不动，渲染日志报缺 key |
 | 时间线页 | macOS `osascript`（采集前台 App） | 只能靠手动补录 |
 | Mac 菜单栏状态图标 | `pyobjc-framework-Cocoa`（`install.sh` 自动装） | 跳过图标，其余服务照常 |
 
 所有可选配置都在 `data/config.env`（已 gitignore），模板见
 [`data/config.env.example`](data/config.env.example)。
+
+额度页最容易漏配：它需要**两处**——`QUOTA_MODULE_DIR` 指向查询模块，
+`PROMATEST_WS` 指向存放 `.env` 的目录（里面要有 `DEEPSEEK_API_KEY` /
+`KIMI_CODING_API_KEY`）。只配前者会报「请设置 DEEPSEEK_API_KEY」；
+两者都不配时该页不会报错，只是**一直停在上一张图**，页脚的时间戳能看出是旧的。
 
 ## 为什么入口都是 Python（重要，别改回 shell）
 
@@ -225,7 +230,7 @@ Kindle 原生状态栏（左上角时间 + 右上角电池）由 `pillowd` 绘�
 另一个隐患：**`/var` 是 64MB tmpfs**，写满后 `dd` / `eips` 会静默失败（画面异常但无报错）。
 `launch.sh` 启动时会截断超 300 行的日志、清抓屏残留，空间低于 8MB 再深度清理。
 
-## 七个会踩的坑
+## 八个会踩的坑
 
 ### 1. Kindle 的 IP 会漂移
 
@@ -292,6 +297,16 @@ ssh root@<ip> 'dd if=/dev/fb0 bs=1088 count=1448' > fb.raw   # 8bpp，行宽 108
 - 降级后写 `data/.schedule-degraded`，渲染调度见到它就**不等 15 分钟**，下一轮立刻重试
 
 错误提示也从正文挪进页脚行：正文底部到页脚线之间只有 20px，任何额外一行都会压字。
+
+### 8. launchd 的 PATH 里没有 `node`
+
+`lark-cli` 以 `#!/usr/bin/env node` 开头，而 `node` 装在 `/usr/local/bin`——
+launchd 的默认 PATH 不含它。结果：同一个命令在终端里跑得好好的，
+被调度器跑就 exit `127`，在页面上表现成「数据源返回异常」。
+
+`install.sh` 现在给每个 plist 写了显式 PATH，`dash_paths.runtime_env()`
+也对子进程做了同样的补齐。两者都要：plist 管直接调用，runtime_env 管
+子进程与外部调用场景。
 
 ## 四页视觉规范
 

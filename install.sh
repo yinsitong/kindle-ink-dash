@@ -61,6 +61,17 @@ echo "→ 生成 LaunchAgent 配置"
 KINDLE_MENUBAR="$MENUBAR" "$PY" - "$ROOT" "$PY" <<'PYEOF'
 import os, plistlib, sys
 ROOT, PYBIN = sys.argv[1], sys.argv[2]
+
+# launchd 默认 PATH 不含 /usr/local/bin，而 lark-cli 是 `#!/usr/bin/env node`
+# 的 node 脚本（node 在 /usr/local/bin）——缺它就直接 127，
+# 渲染脚本会表现成「数据源返回异常」。所以四个 job 都显式给全 PATH。
+PATH_ENV = {"PATH": ":".join([
+    os.path.expanduser("~/.local/bin"),
+    os.path.expanduser("~/.bun/bin"),
+    "/usr/local/bin", "/opt/homebrew/bin",
+    "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+])}
+
 defs = {
  "com.proma.kindle-dash-server": {
    "Label": "com.proma.kindle-dash-server",
@@ -85,6 +96,7 @@ defs = {
    "StartInterval": 60, "RunAtLoad": True},
 }
 for name, d in defs.items():
+    d.setdefault("EnvironmentVariables", PATH_ENV)
     with open(os.path.join(ROOT, "launchd", f"{name}.plist"), "wb") as f:
         plistlib.dump(d, f)
 
@@ -98,6 +110,7 @@ if os.environ.get("KINDLE_MENUBAR", "1") == "1":
       "KeepAlive": {"SuccessfulExit": False},
       "ThrottleInterval": 10,
       "LimitLoadToSessionType": "Aqua",
+      "EnvironmentVariables": PATH_ENV,
       "StandardOutPath": f"{ROOT}/data/menubar.log",
       "StandardErrorPath": f"{ROOT}/data/menubar.log"}
     with open(os.path.join(ROOT, "launchd", "com.proma.kindle-menubar.plist"), "wb") as f:

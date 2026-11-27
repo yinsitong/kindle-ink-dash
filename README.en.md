@@ -141,12 +141,25 @@ radio and drains the battery.
 | Four-page rendering | Python 3 + Pillow | — |
 | Schedule page | [Lark CLI](https://github.com/larksuite/cli) `lark-cli` + macOS calendar permission | shows Apple Calendar only |
 | Todo page | `lark-cli` + `~/.proma/planning.db` (optional) | shows whichever source is available |
-| Quota page | a module exposing `query_deepseek` / `query_kimi` | that page shows N/A; other pages unaffected |
+| Quota page | a module exposing `query_deepseek` / `query_kimi` (`QUOTA_MODULE_DIR`) plus a `.env` with API keys (`PROMATEST_WS`) | the page keeps its previous image; the render log reports the missing key |
 | Timeline page | macOS `osascript` (foreground app) | manual backfill only |
 | Mac menu bar icon | `pyobjc-framework-Cocoa` (`install.sh` installs it) | icon skipped, everything else keeps running |
 
 Everything configurable lives in `data/config.env` (gitignored); see
 [`data/config.env.example`](data/config.env.example).
+
+The quota page is the easiest to misconfigure: it needs **two** settings —
+`QUOTA_MODULE_DIR` for the query module and `PROMATEST_WS` for the directory
+holding `.env` (`DEEPSEEK_API_KEY` / `KIMI_CODING_API_KEY`). Setting only the first
+produces "please set DEEPSEEK_API_KEY"; setting neither produces no error at all,
+and the page simply **stops updating** — the footer timestamp is the only tell.
+
+One more trap, measured: `lark-cli` starts with `#!/usr/bin/env node`, and `node`
+lives in `/usr/local/bin`, which launchd's default PATH does not include. Under
+launchd every Lark call then fails with `127` and surfaces as "data source error"
+while working fine from a terminal. `install.sh` therefore writes an explicit PATH
+into every plist, and `dash_paths.runtime_env()` adds the same directories for
+subprocesses started from cron-like contexts.
 
 ## Why every entry point is Python (do not switch back to shell)
 
@@ -226,7 +239,7 @@ alone misjudges a wallpaper overlay as healthy (measured: 21836 dark pixels).
 Also: **`/var` is a 64MB tmpfs**. When it fills up, `dd` and `eips` fail *silently*.
 `launch.sh` truncates logs over 300 lines and clears screen-grab leftovers at start.
 
-## Seven gotchas
+## Eight gotchas
 
 1. **The Kindle's IP drifts.** A long-powered-off device loses its DHCP lease.
    `bin/kindle_ip.py` degrades gracefully: ARP by MAC → probe historical IPs →
@@ -263,6 +276,12 @@ Also: **`/var` is a 64MB tmpfs**. When it fills up, `dd` and `eips` fail *silent
 
    The error line also moved into the footer: there are only 20 px between the body
    and the footer rule, so any extra line overlaps text.
+8. **launchd's PATH has no `node`.** `lark-cli` begins with `#!/usr/bin/env node`
+   and `node` sits in `/usr/local/bin`, which the default launchd PATH omits. Every
+   Lark call then exits `127` under the scheduler and surfaces as "data source
+   error", while the same command works perfectly in a terminal. The generated
+   plists now set an explicit PATH, and `dash_paths.runtime_env()` pads the same
+   directories for any subprocess.
 
 ## Visual spec
 

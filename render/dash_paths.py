@@ -117,6 +117,28 @@ def _clip(text, limit=120):
     return " ".join((text or "").split())[:limit]
 
 
+# node / bun / homebrew 等运行时目录。
+# launchd 起的进程 PATH 只有 /usr/bin:/bin 一类，而 lark-cli 是 `#!/usr/bin/env node`
+# 的 node 脚本（node 在 /usr/local/bin）：PATH 里缺它就直接 127，
+# 表现成「数据源返回异常」。这里无条件补齐，不依赖父进程环境。
+RUNTIME_PATH_DIRS = [
+    os.path.expanduser("~/.bun/bin"),
+    os.path.expanduser("~/.local/bin"),
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+]
+
+
+def runtime_env():
+    """拼一个对 launchd 也安全的子进程环境（主要是补齐 PATH）。"""
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    for d in RUNTIME_PATH_DIRS:
+        if d not in parts:
+            parts.append(d)
+    return {**os.environ, "PATH": os.pathsep.join(parts)}
+
+
 def lark_json(args, timeout=90, retries=2):
     """跑 lark-cli 子命令并解析 JSON；返回 (data, err)。
 
@@ -127,8 +149,7 @@ def lark_json(args, timeout=90, retries=2):
     输出摘要带进 err，便于事后定位。
     """
     cmd = [LARK_CLI] + list(args)
-    env = {**os.environ,
-           "PATH": os.environ.get("PATH", "") + ":" + os.path.expanduser("~/.bun/bin")}
+    env = runtime_env()
     last = "数据源不可用"
     for attempt in range(max(1, retries)):
         try:
