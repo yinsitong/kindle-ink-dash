@@ -364,10 +364,6 @@ def main():
         lab.setAlignment_(align)          # 0 左 / 1 右 / 2 中
         return lab
 
-    def attr(text, font, color):
-        return NSAttributedString.alloc().initWithString_attributes_(
-            text, {"NSFont": font, "NSColor": color})
-
     class FirstMouseButton(NSButton):
         """未激活窗口里的第一次点击也要生效。
 
@@ -378,9 +374,16 @@ def main():
             return True
 
     class PanelView(AppKit.NSView):
-        """无边框面板的内容：圆角背景 + 图片细边 + 页脚分隔线 + 页签胶囊。"""
+        """无边框面板的内容：圆角背景 + 图片细边 + 页脚分隔线 + 页签。
+
+        页签的文字与选中线都在这里画，不用 NSButton 的 title：
+        `setAttributedTitle_` 会忽略按钮的 setAlignment_，改用字符串自带的段落样式
+        （未设置即左对齐），于是文字靠左、高亮靠按钮中心，必然错位。
+        自己画时两者都用同一个 rect 的中心，不可能再歪。
+        """
 
         tab_rects = None
+        tab_items = None        # [(label, selected, failed)]
         selected = 0
 
         def isFlipped(self):
@@ -406,17 +409,44 @@ def main():
             # 页脚分隔线（两端各让 1px，避开圆角）
             NSBezierPath.fillRect_(NSMakeRect(1, FOOT_Y, POP_W - 2, 1))
 
-            # 选中指示：文字下方一条圆角短线，而不是给整块套一个浅色胶囊。
-            # 胶囊在灰底上会混成一片脏蓝，还和系统按钮的按下态撞脸；
-            # 短线只占 16×3，靠加粗+近黑文字承担主要识别，其余保持留白。
+            # 页签：文字先画，选中项在文字正下方补一条圆角短线。
+            #
+            # 这里**不用**段落样式的 alignment：实测 NSMutableParagraphStyle 的
+            # 居中在 drawInRect 里没有生效（文字整体右偏 20px，正好等于 rect 右
+            # 侧留白），不同系统版本行为还不一致。改成自己量宽度算 x，文字中心
+            # 与选中线中心用同一个公式推导，不可能再错开。
             rects = self.tab_rects or []
-            if 0 <= self.selected < len(rects):
-                x, y, w, h = rects[self.selected]
-                line_w = 16.0
-                NSColor.controlAccentColor().set()
-                NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-                    NSMakeRect(x + (w - line_w) / 2.0, y + h - 3, line_w, 3),
-                    1.5, 1.5).fill()
+            items = self.tab_items or []
+
+            for (x, y, w, h), item in zip(rects, items):
+                text, selected, failed = item
+                if failed:
+                    color = NSColor.systemOrangeColor()
+                elif selected:
+                    color = NSColor.labelColor()
+                else:
+                    color = NSColor.tertiaryLabelColor()
+                font = NSFont.boldSystemFontOfSize_(12.5) if selected \
+                    else NSFont.systemFontOfSize_(12.5)
+
+                attrs = {
+                    AppKit.NSFontAttributeName: font,
+                    AppKit.NSForegroundColorAttributeName: color,
+                }
+                line = NSAttributedString.alloc().initWithString_attributes_(text, attrs)
+                size = line.size()
+                tx = x + (w - size.width) / 2.0
+                # 文字略微上移，给下方的选中线留位置
+                ty = y + (h - size.height) / 2.0 - 2.0
+                line.drawAtPoint_((tx, ty))
+
+                if selected:
+                    line_w = 16.0
+                    cx = x + w / 2.0                  # 与文字同一个中心
+                    NSColor.controlAccentColor().set()
+                    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                        NSMakeRect(cx - line_w / 2.0, y + h - 3.5, line_w, 3),
+                        1.5, 1.5).fill()
 
     class DashPanel(NSPanel):
         """无边框面板：能以 key window 身份接收点击，Esc 关闭。"""
@@ -496,6 +526,8 @@ def main():
 
             view = PanelView.alloc().initWithFrame_(NSMakeRect(0, 0, POP_W, POP_H))
             view.tab_rects = []
+            view.tab_items = [(PAGE_LABEL[n], i == self.page_index, False)
+                              for i, n in enumerate(PAGE_ORDER)]
             view.selected = self.page_index
 
             self.title_label = label("Kindle 看板", NSMakeRect(PAD, 9, 120, 18), 13, bold=True)
@@ -521,8 +553,8 @@ def main():
                 r = NSMakeRect(PAD + i * (TAB_W + 2), TAB_Y, TAB_W, TAB_H)
                 b = FirstMouseButton.alloc().initWithFrame_(r)
                 b.setBordered_(False)
-                b.setAlignment_(2)
                 b.setFocusRingType_(1)      # NSFocusRingTypeNone：不要系统焦点框
+                b.setTransparent_(True)     # 纯热区：文字由 PanelView 画
                 b.setTarget_(self)
                 b.setAction_("tabClicked:")
                 b.setTag_(i)
@@ -681,20 +713,12 @@ def main():
             name = PAGE_ORDER[self.page_index]
             self.status_label.setStringValue_(status_line(st, name))
 
-            # 页签：选中的用粗体 + 主色，失败页用橙色提醒
+            # 页签状态交给 PanelView 绘制（失败页橙色，选中页加粗 + 下划线）
             fails = st.get("failed") or {}
-            for i, btn in enumerate(self.tab_buttons):
-                page = PAGE_ORDER[i]
-                selected = (i == self.page_index)
-                if page in fails:
-                    color = NSColor.systemOrangeColor()
-                elif selected:
-                    color = NSColor.labelColor()
-                else:
-                    color = NSColor.tertiaryLabelColor()
-                font = NSFont.boldSystemFontOfSize_(12.5) if selected \
-                    else NSFont.systemFontOfSize_(12.5)
-                btn.setAttributedTitle_(attr(PAGE_LABEL[page], font, color))
+            self.content_view.tab_items = [
+                (PAGE_LABEL[page], i == self.page_index, page in fails)
+                for i, page in enumerate(PAGE_ORDER)
+            ]
             self.content_view.selected = self.page_index
             self.content_view.setNeedsDisplay_(True)
 
