@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""macOS 菜单栏状态指示：一眼看出 Kindle 看板是否在正常工作。
+"""macOS 菜单栏状态 + Kindle 页面预览弹窗。
 
 菜单栏文字形如 `📟🟢3m`：
-    🟢  一切正常     后面的数字 = Kindle 上次拉图距今几分钟
+    🟢  一切正常     后面的数字 = Kindle 上次拉图距今分钟
     🟡  有异常       端口在、但 Kindle 太久没拉图 / 渲染停了 / 某页渲染失败
     🔴  图床没起来    :8077 无人监听，Kindle 拉不到图
     🌙  夜间休眠     21:00–09:00 Kindle 按设计放睡，不拉图属正常
 
-点开有详情：图床状态与 PID、Kindle 当前 IP 与拉图时间、四页渲染新鲜度、
-Mac 当前 IP；并可直接打开预览页 / 手动渲染 / 重启图床 / 看日志。
+点图标弹出的是一个 NSPopover，里面**直接是看板本身**：四页 PNG 等比缩放显示，
+底部一排页签切换，右上角图标按需重新读取 / 更多操作。不再用一堆「X 分钟前」
+的文字代替内容——那些信息对「看数据」没有帮助，只在页面本身有问题时
+用一句话 + 橙色页签提示。
 
 依赖 PyObjC（pip install pyobjc-framework-Cocoa），install.sh 会自动装。
 为什么用 Python：本项目位于 ~/Downloads 下，macOS TCC 会把 /bin/sh、/bin/bash
@@ -20,7 +22,6 @@ Mac 当前 IP；并可直接打开预览页 / 手动渲染 / 重启图床 / 看�
   - 渲染：data/pages/*.png 的最新 mtime + /tmp/kindle-render.log 的失败行
 """
 
-import glob
 import os
 import re
 import socket
@@ -42,9 +43,8 @@ try:
 except Exception:                                   # 极端情况下也能跑
     DASH_PORT = int(os.environ.get("DASH_PORT", "8077") or 8077)
 
-REFRESH_SEC = 30          # 菜单栏刷新节拍
+REFRESH_SEC = 30          # 菜单栏 / 弹窗刷新节拍
 PULL_OK_MIN = 12          # Kindle 每 5 分钟拉一次，12 分钟内有动作算在线
-PULL_WARN_MIN = 25        # 超过这个还没拉 → 视为掉线
 RENDER_OK_MIN = 20        # 渲染调度每 5 分钟，20 分钟内更新过算正常
 NIGHT_START, NIGHT_END = 21, 9     # 与设备端 dash.sh 的放睡时段一致
 
@@ -55,6 +55,20 @@ PAGE_LABEL = {
     "03-todo.png": "待办",
     "04-timeline.png": "时间线",
 }
+
+# ── 弹窗几何（页面是 1072×1348，按宽度等比缩放）───────────
+POP_W = 460
+PAD = 14
+IMG_W = POP_W - PAD * 2                    # 432
+IMG_H = round(IMG_W * 1348 / 1072)         # 543
+HEAD_H = 36
+FOOT_H = 48
+FOOT_Y = HEAD_H + IMG_H
+POP_H = FOOT_Y + FOOT_H                    # 627
+TAB_W, TAB_H = 62, 26
+TAB_Y = FOOT_Y + (FOOT_H - TAB_H) // 2
+ICON = 26
+ICON_Y = FOOT_Y + (FOOT_H - ICON) // 2
 
 # ── 状态采集（纯本地，无副作用）──────────────────────────
 
@@ -232,99 +246,200 @@ def title_text(st):
     return f"📟{dot}{int(age // 60)}h"
 
 
-def fmt_age(minutes):
-    if minutes is None:
-        return "无记录"
-    if minutes < 1:
-        return "刚刚"
-    if minutes < 60:
-        return f"{int(minutes)} 分钟前"
-    hours = minutes / 60
-    if hours < 24:
-        return f"{hours:.1f} 小时前"
-    return f"{hours / 24:.1f} 天前"
+def short_reason(msg):
+    """把渲染失败的技术原因压成一句人话（弹窗里只占十几个字）。"""
+    m = msg or ""
+    if "API_KEY" in m or "请设置" in m:
+        return "额度页缺 API key"
+    if "超时" in m:
+        return "数据源超时"
+    if "JSON" in m or "退出码" in m:
+        return "飞书数据异常"
+    if "权限" in m:
+        return "权限不足"
+    if "未找到" in m:
+        return "找不到命令"
+    return "数据源异常"
 
 
-def detail_lines(st):
-    """菜单里的只读信息行。"""
-    rows = []
-    if st["up"]:
-        pid = f" · PID {st['pid']}" if st["pid"] else ""
-        rows.append(f"图床 :{DASH_PORT}　✅ 运行中{pid}")
+def page_mtime(name):
+    try:
+        return os.path.getmtime(os.path.join(PAGES_DIR, name))
+    except OSError:
+        return None
+
+
+def status_line(st, page_name):
+    """弹窗顶部的一句话状态 + 当前页的生成时刻（绝对时间，不用「X 分钟前」）。"""
+    state = st["state"]
+    fails = st.get("failed") or {}
+    reason = fails.get(page_name)
+    if reason:
+        word = short_reason(reason)
+        dot = "🟡"
+    elif state == "down":
+        word, dot = "图床未运行", "🔴"
+    elif state == "warn":
+        word, dot = "渲染未更新", "🟡"
+    elif state == "sleep":
+        word, dot = "夜间休眠", "🌙"
     else:
-        rows.append(f"图床 :{DASH_PORT}　❌ 未监听")
+        word, dot = "正常", "🟢"
 
-    if st["kip"]:
-        line = f"Kindle　{st['kip']} · {fmt_age(st['pull_age'])}拉图"
-        if st["state"] == "sleep":
-            line += "（夜间放睡）"
-        rows.append(line)
-    else:
-        rows.append("Kindle　暂无拉图记录")
-
-    if st["render_age"] is None:
-        rows.append("渲染　❌ 还没有生成任何页面")
-    else:
-        rows.append(f"渲染　{fmt_age(st['render_age'])}更新")
-
-    if st["failed"]:
-        for page, msg in list(st["failed"].items())[:3]:
-            label = PAGE_LABEL.get(page, page.replace(".png", ""))
-            short = re.sub(r"^\s*rc=\d+:?\s*", "", msg)
-            short = re.sub(r"^\s*Error:?\s*", "", short)[:60]
-            rows.append(f"⚠️ {label}页：{short}")
-
-    rows.append(f"Mac　{st['myip'] or '无局域网 IP'}")
-    return rows
+    ts = page_mtime(page_name)
+    clock = datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "未生成"
+    return f"{dot} {word}　·　{clock}"
 
 
-def page_lines(st):
-    rows = []
-    for name, ts in st["pages"]:
-        age = (time.time() - ts) / 60 if ts else None
-        mark = "·" if ts and age is not None and age <= 60 else "!"
-        label = PAGE_LABEL.get(name, name)
-        rows.append(f"　{mark} {label}　{fmt_age(age)}")
-    return rows
+def dbg(msg):
+    """MB_DEBUG=1 时写 /tmp/mb-debug.log。stderr 会被 AppKit 吞掉，不能靠它。"""
+    if os.environ.get("MB_DEBUG") != "1":
+        return
+    try:
+        with open("/tmp/mb-debug.log", "a") as f:
+            f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+    except OSError:
+        pass
 
 
 # ── GUI ──────────────────────────────────────────────────
 def main():
     try:
-        import objc
         import AppKit
         from AppKit import (
-            NSApplication, NSApplicationActivationPolicyAccessory, NSMenu,
-            NSMenuItem, NSStatusBar, NSVariableStatusItemLength, NSWorkspace,
+            NSApplication, NSApplicationActivationPolicyAccessory, NSBackingStoreBuffered,
+            NSButton, NSColor, NSEvent, NSFont, NSImage, NSImageView, NSMenu, NSMenuItem,
+            NSPanel, NSScreen, NSStatusBar, NSTextField, NSVariableStatusItemLength,
+            NSWindowStyleMaskBorderless, NSWorkspace, NSBezierPath, NSMakeRect, NSMakeSize,
         )
-        from Foundation import NSURL, NSObject, NSTimer
+        from Foundation import NSAttributedString, NSURL, NSObject, NSTimer
     except ImportError:
-        print("缺少 PyObjC：pip install pyobjc-framework-Cocoa", file=sys.stderr)
+        print("缺少 PyObjC：pip install pyobjc-framework-cocoa", file=sys.stderr)
         return 2
 
-    # 单实例：launchd 重载或手动重跑时不出现两个图标
+    # 单实例：launchd 重载或手动重跑时不出现两个图标。
+    # 直接扫进程而不是只看 PID 文件——文件在崩溃/并发启动时会留下脏数据，
+    # 而两个实例同时存在会让菜单栏出现两个 📟、各自弹各自的窗口。
     try:
-        os.makedirs(BASE, exist_ok=True)
         if os.path.exists(PID_FILE):
             with open(PID_FILE) as f:
-                old = f.read().strip()
-            if old.isdigit() and int(old) != os.getpid():
-                try:
-                    os.kill(int(old), 0)
-                    print(f"已有实例在运行（PID {old}），退出", file=sys.stderr)
-                    return 0
-                except OSError:
-                    pass
+                old = int(f.read().strip() or 0)
+        else:
+            old = 0
+    except (OSError, ValueError):
+        old = 0
+    if old and old != os.getpid():
+        try:
+            os.kill(old, 0)
+            print(f"已有实例在运行（PID {old}），退出", file=sys.stderr)
+            return 0
+        except OSError:
+            pass
+    try:
+        r = subprocess.run(["pgrep", "-f", os.path.join(ROOT, "bin", "menubar.py")],
+                           capture_output=True, text=True, timeout=3)
+        others = [int(p) for p in (r.stdout or "").split()
+                  if p.strip().isdigit() and int(p) != os.getpid()]
+        if others:
+            print(f"已有实例在运行（PID {others[0]}），退出", file=sys.stderr)
+            return 0
+    except Exception:
+        pass
+    try:
         with open(PID_FILE, "w") as f:
             f.write(str(os.getpid()))
     except OSError:
         pass
 
+    def label(text, rect, size, bold=False, align=0, color=None):
+        lab = NSTextField.alloc().initWithFrame_(rect)
+        lab.setBezeled_(False)
+        lab.setDrawsBackground_(False)
+        lab.setEditable_(False)
+        lab.setSelectable_(False)
+        lab.setStringValue_(text)
+        lab.setFont_(NSFont.boldSystemFontOfSize_(size) if bold
+                     else NSFont.systemFontOfSize_(size))
+        lab.setTextColor_(color or NSColor.labelColor())
+        lab.setAlignment_(align)          # 0 左 / 1 右 / 2 中
+        return lab
+
+    def attr(text, font, color):
+        return NSAttributedString.alloc().initWithString_attributes_(
+            text, {"NSFont": font, "NSColor": color})
+
+    class FirstMouseButton(NSButton):
+        """未激活窗口里的第一次点击也要生效。
+
+        否则 macOS 会把这一下当成「激活窗口」吞掉，用户要点两次才有反应。
+        """
+
+        def acceptsFirstMouse_(self, _event):
+            return True
+
+    class PanelView(AppKit.NSView):
+        """无边框面板的内容：圆角背景 + 图片细边 + 页脚分隔线 + 页签胶囊。"""
+
+        tab_rects = None
+        selected = 0
+
+        def isFlipped(self):
+            return True                      # 坐标从左上角算，写布局更直观
+
+        def acceptsFirstMouse_(self, _event):
+            return True
+
+        def drawRect_(self, rect):
+            card = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                self.bounds(), 14, 14)
+            NSColor.windowBackgroundColor().set()
+            card.fill()
+            NSColor.separatorColor().set()
+            card.setLineWidth_(1.0)
+            card.stroke()
+
+            # 图片周围一圈细边，浅色背景下不至于糊在一起
+            NSColor.separatorColor().set()
+            NSBezierPath.strokeRect_(NSMakeRect(PAD - 0.5, HEAD_H - 0.5,
+                                                IMG_W + 1, IMG_H + 1))
+
+            # 页脚分隔线（两端各让 1px，避开圆角）
+            NSBezierPath.fillRect_(NSMakeRect(1, FOOT_Y, POP_W - 2, 1))
+
+            rects = self.tab_rects or []
+            if 0 <= self.selected < len(rects):
+                x, y, w, h = rects[self.selected]
+                NSColor.controlAccentColor().colorWithAlphaComponent_(0.22).set()
+                NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    NSMakeRect(x, y, w, h), 7, 7).fill()
+
+    class DashPanel(NSPanel):
+        """无边框面板：能以 key window 身份接收点击，Esc 关闭。"""
+
+        app = None
+
+        def canBecomeKeyWindow(self):
+            return True
+
+        def cancelOperation_(self, _event):
+            if self.app is not None:
+                self.app.hide_panel()
+
     class MenubarApp(NSObject):
         def applicationDidFinishLaunching_(self, _note):
-            self.state = None
-            self.menu_open = False
+            self.state = {"state": "warn", "failed": {}, "pull_age": None}
+            self.page_index = int(os.environ.get("MENUBAR_PAGE", "0") or 0)
+            self.page_index = max(0, min(self.page_index, len(PAGE_ORDER) - 1))
+            self.panel_open = False
             self._last_title = None
+            self._img_path = None
+            self._img_mtime = None
+            self._pending_reloads = 0
+            self._reload_timer = None
+            self._watch_timer = None
+            self._mouse_down = False
+            self.tab_buttons = []
+
             self.status_item = NSStatusBar.systemStatusBar() \
                 .statusItemWithLength_(NSVariableStatusItemLength)
             self.status_item.retain()
@@ -334,140 +449,329 @@ def main():
                     button.setFont_(button.font().fontWithSize_(13))
                 except Exception:
                     pass
-                # 菜单**平时不挂在 item 上**，只在点击那一刻临时挂上。
-                # 如果常驻 setMenu_，系统靠状态项窗口 frame 的缓存算菜单位置；
-                # 而这里每 30 秒会重设按钮标题，cache 一旦失效，菜单就会被
-                # 丢到屏幕最右侧而不是图标下方（本机实测确实如此）。
                 button.setTarget_(self)
                 button.setAction_("handleClick:")
-                # 这两个掩码只能从 AppKit 模块属性取，from-import 拿不到
                 button.sendActionOn_(
                     int(AppKit.NSEventMaskLeftMouseUp) | int(AppKit.NSEventMaskRightMouseUp))
+
+            self.build_panel()
             self.refresh()
             NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
                 float(REFRESH_SEC), self, "tick:", None, True)
-            # 排障用：MENUBAR_SELFTEST=1 时自动弹出菜单，方便核对菜单内容
+
+            # 排障用：MENUBAR_SELFTEST=1 时自动弹窗，便于截图核对
             if os.environ.get("MENUBAR_SELFTEST") == "1":
                 NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
                     2.0, self, "selftest:", None, False)
 
         def selftest_(self, _timer):
-            self.handleClick_(self.status_item.button())
+            self.show_panel()
 
-        # ── 点击弹菜单 ────────────────────────
-        def handleClick_(self, sender):
-            """现刷状态 → 临时挂菜单 → performClick 弹 → 摘掉。
+        # ── 面板构建 ──────────────────────────
+        def build_panel(self):
+            # 不用 NSPopover：它的位置取决于状态项窗口的 frame 缓存，
+            # 而按钮标题每刷新一次就会让缓存失效，弹窗会飘到屏幕角落
+            # （本项目两次踩到同一类问题）。改成自己算位置的自绘面板，
+            # 锚点直接从鼠标位置取，不依赖任何缓存。
+            # 用普通无边框面板（不要 NonactivatingPanel）：
+            # 后者不会激活本 App，而「未授权激活」的窗口第一次点击只会
+            # 让窗口前置、不会把点击交给按钮，等于每次都要点两下。
+            mask = NSWindowStyleMaskBorderless
+            panel = DashPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+                NSMakeRect(0, 0, POP_W, POP_H), mask, NSBackingStoreBuffered, False)
+            panel.app = self
+            panel.setOpaque_(False)
+            panel.setBackgroundColor_(NSColor.clearColor())
+            panel.setHasShadow_(True)
+            panel.setMovable_(False)
+            panel.setLevel_(int(getattr(AppKit, "NSStatusWindowLevel", 25)))
+            panel.setCollectionBehavior_(
+                int(getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1))
+                | int(getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)))
 
-            performClick 会阻塞到菜单关闭，所以摘下时菜单已经收起，
-            下一次点击系统会按当时真实的按钮位置重新算坐标。
-            """
-            print("click -> 弹菜单", file=sys.stderr, flush=True)
-            self.refresh()
-            self.menu_open = True
+            view = PanelView.alloc().initWithFrame_(NSMakeRect(0, 0, POP_W, POP_H))
+            view.tab_rects = []
+            view.selected = self.page_index
+
+            self.title_label = label("Kindle 看板", NSMakeRect(PAD, 9, 120, 18), 13, bold=True)
+            self.status_label = label("", NSMakeRect(POP_W - PAD - 250, 10, 250, 17),
+                                      11, align=1, color=NSColor.secondaryLabelColor())
+            view.addSubview_(self.title_label)
+            view.addSubview_(self.status_label)
+
+            self.image_view = NSImageView.alloc().initWithFrame_(
+                NSMakeRect(PAD, HEAD_H, IMG_W, IMG_H))
+            self.image_view.setImageScaling_(
+                int(getattr(AppKit, "NSImageScaleProportionallyUpOrDown", 3)))
+            view.addSubview_(self.image_view)
+
+            self.empty_label = label("这一页还没有生成",
+                                     NSMakeRect(PAD, HEAD_H + IMG_H // 2 - 10, IMG_W, 20),
+                                     13, align=2, color=NSColor.tertiaryLabelColor())
+            self.empty_label.setHidden_(True)
+            view.addSubview_(self.empty_label)
+
+            # 页签
+            for i, name in enumerate(PAGE_ORDER):
+                r = NSMakeRect(PAD + i * (TAB_W + 2), TAB_Y, TAB_W, TAB_H)
+                b = FirstMouseButton.alloc().initWithFrame_(r)
+                b.setBordered_(False)
+                b.setAlignment_(2)
+                b.setFocusRingType_(1)      # NSFocusRingTypeNone：不要系统焦点框
+                b.setTarget_(self)
+                b.setAction_("tabClicked:")
+                b.setTag_(i)
+                view.addSubview_(b)
+                self.tab_buttons.append(b)
+                view.tab_rects.append((r.origin.x, r.origin.y, r.size.width, r.size.height))
+
+            # 右下角两个图标按钮：重新读取 / 更多
+            self.reload_button = self.make_icon_button(
+                "arrow.clockwise", NSMakeRect(POP_W - PAD - ICON * 2 - 6, ICON_Y, ICON, ICON),
+                "actReload:")
+            self.more_button = self.make_icon_button(
+                "ellipsis", NSMakeRect(POP_W - PAD - ICON, ICON_Y, ICON, ICON), "actMore:")
+            view.addSubview_(self.reload_button)
+            view.addSubview_(self.more_button)
+
+            panel.setContentView_(view)
+            self.panel = panel
+            self.content_view = view
+
+        def make_icon_button(self, symbol, rect, action):
+            b = FirstMouseButton.alloc().initWithFrame_(rect)
+            b.setBordered_(False)
+            b.setFocusRingType_(1)
+            img = NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, None)
+            if img is not None:
+                img.setSize_(NSMakeSize(14, 14))
+                b.setImage_(img)
+                try:
+                    b.setImagePosition_(1)                 # 只显示图标
+                except Exception:
+                    pass
+            b.setTarget_(self)
+            b.setAction_(action)
             try:
-                self.status_item.setMenu_(self.build_menu(self.state))
-                sender.highlight_(True)
-                sender.performClick_(None)
-            finally:
-                self.status_item.setMenu_(None)
-                self.menu_open = False
-                sender.highlight_(False)
+                b.setContentTintColor_(NSColor.secondaryLabelColor())
+            except Exception:
+                pass
+            b.setToolTip_({"arrow.clockwise": "重新读取页面",
+                           "ellipsis": "更多"}.get(symbol, ""))
+            return b
 
-        # ── 刷新与菜单构建 ─────────────────────
+        # ── 显示 / 隐藏 ───────────────────────
+        def handleClick_(self, sender):
+            if self.panel_open:
+                self.hide_panel()
+            else:
+                self.show_panel()
+
+        def show_panel(self):
+            self.refresh()
+            self.refresh()
+            self.update_popover(force_image=True)
+
+            mouse = NSEvent.mouseLocation()          # 全局坐标，左下角原点
+            # 排障用的虚拟锚点：MENUBAR_SELFTEST_AT="x,y"（全局坐标，
+            # 与 NSEvent.mouseLocation 同一坐标系），用于无人点击时核对位置
+            fake = os.environ.get("MENUBAR_SELFTEST_AT", "")
+            if fake and "," in fake:
+                try:
+                    fx, fy = [float(v) for v in fake.split(",", 1)]
+                    mouse = type("Anchor", (), {"x": fx, "y": fy})()
+                except ValueError:
+                    pass
+            scr = NSScreen.mainScreen()
+            for s in NSScreen.screens():
+                f = s.frame()
+                if (f.origin.x <= mouse.x <= f.origin.x + f.size.width and
+                        f.origin.y <= mouse.y <= f.origin.y + f.size.height):
+                    scr = s
+                    break
+            vf = scr.visibleFrame()
+            x = mouse.x - POP_W / 2.0
+            x = max(vf.origin.x + 8, min(x, vf.origin.x + vf.size.width - POP_W - 8))
+            y = mouse.y - 6 - POP_H
+            y = max(y, vf.origin.y + 8)
+
+            # 先激活 App 再上窗口：顺序反过来的话点击不会落到控件上
+            app = NSApplication.sharedApplication()
+            try:
+                app.activateIgnoringOtherApps_(True)
+            except Exception:
+                pass
+            self.panel.setFrame_display_(NSMakeRect(x, y, POP_W, POP_H), True)
+            self.panel.makeKeyAndOrderFront_(None)
+            self.panel_open = True
+            dbg("panel at %.0f,%.0f active=%s" % (
+                x, y, NSApplication.sharedApplication().isActive()))
+            self.start_outside_watch()
+
+        # ── 点击面板外关闭 ────────────────────
+        # 面板是普通窗口，App 未必能抢到焦点（macOS 对后台进程激活有限制），
+        # 所以不依赖 applicationDidResignActive，改为轻量轮询鼠标按键：
+        # 只在面板打开期间每 150ms 查一次，按下时指针在面板外就收起。
+        def start_outside_watch(self):
+            if self._watch_timer is None:
+                self._mouse_down = False
+                self._watch_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                    0.15, self, "tickOutside:", None, True)
+
+        def stop_outside_watch(self):
+            if self._watch_timer is not None:
+                self._watch_timer.invalidate()
+                self._watch_timer = None
+
+        def tickOutside_(self, _timer):
+            if not self.panel_open:
+                self.stop_outside_watch()
+                return
+            down = int(NSEvent.pressedMouseButtons()) != 0
+            if down and not self._mouse_down:
+                m = NSEvent.mouseLocation()
+                f = self.panel.frame()
+                inside = (f.origin.x <= m.x <= f.origin.x + f.size.width and
+                          f.origin.y <= m.y <= f.origin.y + f.size.height)
+                if not inside:
+                    self.hide_panel("outside")
+            self._mouse_down = down
+
+        def hide_panel(self, why="?"):
+            self.stop_outside_watch()
+            if self.panel.isVisible():
+                self.panel.orderOut_(None)
+            self.panel_open = False
+            self.refresh()
+
+        def applicationDidResignActive_(self, _note):
+            if self.panel_open:
+                self.hide_panel("resign")
+
+        # ── 刷新 ─────────────────────────────
         def tick_(self, _timer):
             self.refresh()
 
         def refresh(self):
             try:
                 st = collect()
-            except Exception as e:                   # 绝不让采集异常杀掉图标
+            except Exception as e:                      # 绝不让采集异常杀掉图标
                 st = {"state": "warn", "up": False, "pid": "", "kip": None,
                       "pull_age": None, "pages": [], "render_age": None,
                       "failed": {"collect": str(e)}, "myip": ""}
             self.state = st
-            if self.menu_open:                       # 菜单开着时不改文案，否则会跟着漂
+
+            if not self.panel_open:                     # 面板开着时不改标题，避免图标抖动
+                title = title_text(st)
+                if title != self._last_title:
+                    self.status_item.button().setTitle_(title)
+                    self._last_title = title
+                self.status_item.button().setToolTip_(
+                    f"Kindle 看板 · {VERDICT[st['state']]}（点开看页面）")
+
+            self.update_popover(force_image=False)
+
+        def update_popover(self, force_image=False):
+            st = self.state or {}
+            name = PAGE_ORDER[self.page_index]
+            self.status_label.setStringValue_(status_line(st, name))
+
+            # 页签：选中的用粗体 + 主色，失败页用橙色提醒
+            fails = st.get("failed") or {}
+            for i, btn in enumerate(self.tab_buttons):
+                page = PAGE_ORDER[i]
+                selected = (i == self.page_index)
+                if page in fails:
+                    color = NSColor.systemOrangeColor()
+                elif selected:
+                    color = NSColor.labelColor()
+                else:
+                    color = NSColor.secondaryLabelColor()
+                font = NSFont.boldSystemFontOfSize_(12) if selected \
+                    else NSFont.systemFontOfSize_(12)
+                btn.setAttributedTitle_(attr(PAGE_LABEL[page], font, color))
+            self.content_view.selected = self.page_index
+            self.content_view.setNeedsDisplay_(True)
+
+            if force_image:
+                self._img_mtime = None
+            self.reload_image(force=force_image)
+
+        def reload_image(self, force=False):
+            """页面 PNG 变了才重新解码：开着时每 30 秒 stat 一次，开销可忽略。"""
+            name = PAGE_ORDER[self.page_index]
+            path = os.path.join(PAGES_DIR, name)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                mtime = None
+            if not force and path == self._img_path and mtime == self._img_mtime:
                 return
-            item = self.status_item
-            title = title_text(st)
-            # 只在真的变化时才写：反复 setTitle 会引起重新布局，
-            # 状态项窗口 frame 的缓存会被打穿，菜单位置又跑掉。
-            if title != self._last_title:
-                item.button().setTitle_(title)
-                self._last_title = title
-            item.button().setToolTip_(
-                f"Kindle 看板 · {VERDICT[st['state']]}　"
-                f"{'拉图 ' + fmt_age(st['pull_age']) if st['pull_age'] is not None else '无拉图记录'}")
+            self._img_path, self._img_mtime = path, mtime
+            img = NSImage.alloc().initWithContentsOfFile_(path) if mtime else None
+            self.image_view.setImage_(img)
+            self.empty_label.setHidden_(img is not None)
 
-        def build_menu(self, st):
+        # ── 交互 ─────────────────────────────
+        def tabClicked_(self, sender):
+            idx = int(sender.tag())
+            if 0 <= idx < len(PAGE_ORDER):
+                self.page_index = idx
+                self.update_popover(force_image=True)
+
+        def actReload_(self, _sender):
+            self.update_popover(force_image=True)
+
+        def actMore_(self, sender):
             menu = NSMenu.alloc().init()
-            menu.setAutoenablesItems_(False)
-
-            head = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                f"Kindle 看板 · {VERDICT[st['state']]}", None, "")
-            head.setEnabled_(False)
-            menu.addItem_(head)
-
-            menu.addItem_(NSMenuItem.separatorItem())
-            for line in detail_lines(st) + page_lines(st):
-                it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(line, None, "")
-                it.setEnabled_(False)        # 纯信息行，不做动作
-                menu.addItem_(it)
-
-            menu.addItem_(NSMenuItem.separatorItem())
-            for title, sel in (
-                ("打开预览页", "actPreview:"),
-                ("立即重新渲染", "actRender:"),
-                ("重启图床服务", "actRestart:"),
-                ("打开项目目录", "actFolder:"),
-                ("打开日志", "actLog:"),
-            ):
+            for title, sel in (("立即重新渲染", "actRender:"),
+                               ("打开项目目录", "actFolder:"),
+                               ("打开日志", "actLog:"),
+                               ("在浏览器中打开", "actPreview:")):
                 it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, sel, "")
                 it.setTarget_(self)
                 menu.addItem_(it)
-
             menu.addItem_(NSMenuItem.separatorItem())
-            it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("立即刷新", "actRefresh:", "")
+            it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "退出菜单栏图标", "actQuit:", "")
             it.setTarget_(self)
             menu.addItem_(it)
-            it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("退出菜单栏图标", "actQuit:", "q")
-            it.setTarget_(self)
-            menu.addItem_(it)
-            return menu
-
-        # ── 菜单动作 ─────────────────────────
-        def actPreview_(self, _sender):
-            NSWorkspace.sharedWorkspace().openURL_(
-                NSURL.URLWithString_(f"http://127.0.0.1:{DASH_PORT}/"))
+            NSMenu.popUpContextMenu_withEvent_forView_(
+                menu, NSApplication.sharedApplication().currentEvent(), sender)
 
         def actRender_(self, _sender):
             subprocess.Popen([sys.executable, os.path.join(ROOT, "bin", "render_all.py")],
                              cwd=ROOT, start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.refresh()
+            # 连读 60 秒：额度/待办/时间线几秒就好，日程页慢但也会逐步刷新
+            self._pending_reloads = 12
+            if self._reload_timer is None:
+                self._reload_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                    5.0, self, "tickReload:", None, True)
 
-        def actRestart_(self, _sender):
-            subprocess.Popen(
-                ["launchctl", "kickstart", "-k",
-                 f"gui/{os.getuid()}/com.proma.kindle-dash-server"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-                3.0, self, "tick:", None, False)
+        def tickReload_(self, timer):
+            self._pending_reloads -= 1
+            self.update_popover(force_image=True)
+            if self._pending_reloads <= 0:
+                timer.invalidate()
+                self._reload_timer = None
+
+        def actPreview_(self, _sender):
+            NSWorkspace.sharedWorkspace().openURL_(
+                NSURL.URLWithString_(f"http://127.0.0.1:{DASH_PORT}/"))
 
         def actFolder_(self, _sender):
-            NSWorkspace.sharedWorkspace().openURL_(
-                NSURL.fileURLWithPath_(ROOT))
+            NSWorkspace.sharedWorkspace().openURL_(NSURL.fileURLWithPath_(ROOT))
 
         def actLog_(self, _sender):
-            for path in (SERVER_LOG, RENDER_LOG):
+            for path in (RENDER_LOG, SERVER_LOG):
                 if os.path.exists(path):
                     NSWorkspace.sharedWorkspace().openURL_(
                         NSURL.fileURLWithPath_(path))
                     break
 
-        def actRefresh_(self, _sender):
-            self.refresh()
-
         def actQuit_(self, _sender):
+            self.hide_panel()
             try:
                 os.unlink(PID_FILE)
             except OSError:

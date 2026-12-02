@@ -59,8 +59,8 @@ much work is left today.
 
 - Five LaunchAgents: render (5 min), image server (KeepAlive), time logger (1 min), watchdog (1 min),
   macOS menu bar status icon (always on)
-- Menu bar status: a colour dot plus time since the last pull tells you at a glance whether the
-  image host, the renderer and the Kindle are all on schedule (see below)
+- Menu bar status: a colour dot plus time since the last pull; clicking it shows the dashboard
+  pages themselves (see below)
 - Watchdog locates the device by MAC, gates rendering on a private IP, rate-limits SSH recovery
 - Every long-running entry point is `.py` (see the TCC note below) so `~/Downloads` is not blocked
 - Weekly report: `render/weekly_report.py` summarizes the week and can push to Lark
@@ -122,7 +122,7 @@ Mac                                                       Kindle
 │  ├─ serve.py         :8077 image host │   ② Kindle pulls with wget
 │  ├─ time_logger.py   every 1 min      │   ③ image painted below y=100
 │  ├─ watchdog.py      every 1 min      │   ④ top 100px keeps native status bar
-│  └─ menubar.py       menu bar status  │
+│  └─ menubar.py       icon + preview   │
 └───────────────────────────────────────┘
                      ↑ SSH (address / process recovery, rate-limited)
                      │
@@ -176,7 +176,7 @@ through `subprocess`. Switching a plist back to `/bin/sh` makes it fail with 126
 > Without living in `~/Downloads` this restriction does not apply, but keeping Python
 > entry points is more portable anyway.
 
-## macOS menu bar: is the dashboard alive?
+## macOS menu bar: the popup *is* the dashboard
 
 Because **the Kindle pulls**, a static screen tells you nothing: the content may not have
 changed, the device may be asleep, or the Mac side may be broken. The menu bar reduces all
@@ -191,11 +191,16 @@ Title = `📟` + colour dot + time since the last pull (e.g. `📟🟢3m`, `📟
 | 🔴 | Nothing listening on `:8077` — the Kindle cannot fetch an image right now |
 | 🌙 | Night sleep (no pulls between 21:00 and 09:00 is by design in `dash.sh`) |
 
-Open the menu for details and shortcuts:
+Clicking the icon opens a panel that **shows the dashboard itself**, not a list of
+"x minutes ago" lines:
 
-- Image host state and PID, the Kindle's IP and last pull, freshness of each of the four pages, the Mac's IP
-- A failing page states its reason (e.g. "quota page: set DEEPSEEK_API_KEY")
-- One-click: open preview, render now, restart image host, open project folder, open logs
+- The page PNG scaled proportionally (432×543) — identical to what the Kindle displays
+- One status line plus the **generation time of the current page** (absolute, e.g.
+  `🟢 正常 · 14:58`); a failing page turns its tab orange and the reason appears on top
+- Tabs at the bottom switch quota / schedule / todo / timeline; `⟳` reloads from disk,
+  `⋯` opens render-now / project folder / logs / browser preview / quit
+- Clicking anywhere outside dismisses it; the panel is anchored to the pointer, so it always
+  appears right under the icon
 
 How it works (`bin/menubar.py`, refreshes every 30 s):
 
@@ -206,6 +211,13 @@ How it works (`bin/menubar.py`, refreshes every 30 s):
 - Loopback and local-IP requests are ignored — those come from the install self-check or a browser
   preview, not from the device
 - Health checks use `/health`, which neither advances the rotation nor writes the access log
+- **No `NSPopover`**: its position comes from the status item's cached window frame, and the
+  title is rewritten every few minutes — once that cache goes stale the popover lands in a
+  screen corner (hit twice in this project). The panel is a self-drawn borderless window
+  anchored to the pointer position at click time, with no cache involved
+- Dismissal does not rely on app activation (macOS throttles focus stealing by background
+  processes); while the panel is open it polls the mouse button every 150 ms and closes when
+  a press lands outside
 - Single instance: a second launch exits; "Quit" really quits, only crashes are restarted by launchd
 
 ## The status bar: use the Kindle's own
