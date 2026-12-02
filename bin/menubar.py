@@ -65,7 +65,7 @@ HEAD_H = 36
 FOOT_H = 48
 FOOT_Y = HEAD_H + IMG_H
 POP_H = FOOT_Y + FOOT_H                    # 627
-TAB_W, TAB_H = 62, 26
+TAB_W, TAB_H = 64, 30
 TAB_Y = FOOT_Y + (FOOT_H - TAB_H) // 2
 ICON = 26
 ICON_Y = FOOT_Y + (FOOT_H - ICON) // 2
@@ -406,12 +406,17 @@ def main():
             # 页脚分隔线（两端各让 1px，避开圆角）
             NSBezierPath.fillRect_(NSMakeRect(1, FOOT_Y, POP_W - 2, 1))
 
+            # 选中指示：文字下方一条圆角短线，而不是给整块套一个浅色胶囊。
+            # 胶囊在灰底上会混成一片脏蓝，还和系统按钮的按下态撞脸；
+            # 短线只占 16×3，靠加粗+近黑文字承担主要识别，其余保持留白。
             rects = self.tab_rects or []
             if 0 <= self.selected < len(rects):
                 x, y, w, h = rects[self.selected]
-                NSColor.controlAccentColor().colorWithAlphaComponent_(0.22).set()
+                line_w = 16.0
+                NSColor.controlAccentColor().set()
                 NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-                    NSMakeRect(x, y, w, h), 7, 7).fill()
+                    NSMakeRect(x + (w - line_w) / 2.0, y + h - 3, line_w, 3),
+                    1.5, 1.5).fill()
 
     class DashPanel(NSPanel):
         """无边框面板：能以 key window 身份接收点击，Esc 关闭。"""
@@ -686,9 +691,9 @@ def main():
                 elif selected:
                     color = NSColor.labelColor()
                 else:
-                    color = NSColor.secondaryLabelColor()
-                font = NSFont.boldSystemFontOfSize_(12) if selected \
-                    else NSFont.systemFontOfSize_(12)
+                    color = NSColor.tertiaryLabelColor()
+                font = NSFont.boldSystemFontOfSize_(12.5) if selected \
+                    else NSFont.systemFontOfSize_(12.5)
                 btn.setAttributedTitle_(attr(PAGE_LABEL[page], font, color))
             self.content_view.selected = self.page_index
             self.content_view.setNeedsDisplay_(True)
