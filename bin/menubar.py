@@ -66,6 +66,8 @@ FOOT_H = 48
 FOOT_Y = HEAD_H + IMG_H
 POP_H = FOOT_Y + FOOT_H                    # 627
 TAB_W, TAB_H = 64, 30
+TAB_FONT = 13          # 与标题同号：1x 屏上 12pt 中文笔画会糊
+TAB_LABEL_H = 18
 TAB_Y = FOOT_Y + (FOOT_H - TAB_H) // 2
 ICON = 26
 ICON_Y = FOOT_Y + (FOOT_H - ICON) // 2
@@ -291,6 +293,50 @@ def status_line(st, page_name):
     return f"{dot} {word}　·　{clock}"
 
 
+CACHE_DIR = os.path.join(BASE, ".menubar-cache")
+
+
+def scaled_page_png(path, w_pt, h_pt, scale):
+    """把 1072×1348 的页面图按显示尺寸做一次 Lanczos 缩放，返回可 1:1 绘制的路径。
+
+    为什么需要：面板宽 432pt，页面图 1072px，直接交给 NSImageView 会由视图层
+    做插值（内核不可控，中文笔画容易糊成一团）。这里先用 Pillow 精确缩到
+    设备像素尺寸（432×543 @1x、864×1086 @2x），视图拿到的是像素级 1:1，
+    再不做任何重采样，屏幕上的字才和 Kindle 上一致清晰。
+
+    返回 None 表示缩放失败（缺 Pillow 等），调用方回落到原图。
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    tw, th = max(1, int(round(w_pt * scale))), max(1, int(round(h_pt * scale)))
+    try:
+        stamp = int(os.path.getmtime(path))
+    except OSError:
+        return None
+    out = os.path.join(CACHE_DIR, "%s-%dx%d-%d.png" % (
+        os.path.splitext(os.path.basename(path))[0], tw, th, stamp))
+    if os.path.exists(out):
+        return out
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with Image.open(path) as im:
+            im.convert("L").resize((tw, th), Image.LANCZOS).save(out, optimize=True)
+        # 只留当前这几张，避免缓存越攒越多
+        for f in os.listdir(CACHE_DIR):
+            fp = os.path.join(CACHE_DIR, f)
+            if os.path.isfile(fp) and fp != out:
+                try:
+                    os.unlink(fp)
+                except OSError:
+                    pass
+        return out
+    except Exception as e:
+        dbg("scale failed: %s" % e)
+        return None
+
+
 def dbg(msg):
     """MB_DEBUG=1 时写 /tmp/mb-debug.log。stderr 会被 AppKit 吞掉，不能靠它。"""
     if os.environ.get("MB_DEBUG") != "1":
@@ -351,7 +397,16 @@ def main():
     except OSError:
         pass
 
-    def label(text, rect, size, bold=False, align=0, color=None):
+    # 对齐常量必须从 AppKit 取符号值：macOS 27 上 NSTextAlignmentCenter=1、
+    # Right=2，与经典 AppKit 的 right=1 / center=2 正好相反。
+    # 之前硬编码 2 想居中，实际得到右对齐——页签文字因此整体贴右。
+    ALIGN = {
+        "left": int(getattr(AppKit, "NSTextAlignmentLeft", 0)),
+        "center": int(getattr(AppKit, "NSTextAlignmentCenter", 2)),
+        "right": int(getattr(AppKit, "NSTextAlignmentRight", 1)),
+    }
+
+    def label(text, rect, size, bold=False, align="left", color=None):
         lab = NSTextField.alloc().initWithFrame_(rect)
         lab.setBezeled_(False)
         lab.setDrawsBackground_(False)
@@ -361,7 +416,7 @@ def main():
         lab.setFont_(NSFont.boldSystemFontOfSize_(size) if bold
                      else NSFont.systemFontOfSize_(size))
         lab.setTextColor_(color or NSColor.labelColor())
-        lab.setAlignment_(align)          # 0 左 / 1 右 / 2 中
+        lab.setAlignment_(ALIGN[align])
         return lab
 
     class FirstMouseButton(NSButton):
@@ -383,7 +438,6 @@ def main():
         """
 
         tab_rects = None
-        tab_items = None        # [(label, selected, failed)]
         selected = 0
 
         def isFlipped(self):
@@ -409,44 +463,21 @@ def main():
             # 页脚分隔线（两端各让 1px，避开圆角）
             NSBezierPath.fillRect_(NSMakeRect(1, FOOT_Y, POP_W - 2, 1))
 
-            # 页签：文字先画，选中项在文字正下方补一条圆角短线。
+            # 页签只在这里画选中线；文字是 NSTextField（见 build_panel）。
             #
-            # 这里**不用**段落样式的 alignment：实测 NSMutableParagraphStyle 的
-            # 居中在 drawInRect 里没有生效（文字整体右偏 20px，正好等于 rect 右
-            # 侧留白），不同系统版本行为还不一致。改成自己量宽度算 x，文字中心
-            # 与选中线中心用同一个公式推导，不可能再错开。
+            # 为什么文字不自己画：手绘要走 drawAtPoint，落笔坐标很难正好落在
+            # 设备像素上（居中算出来的 x 天然带小数），叠加 12.5pt 这种非整数
+            # 字号，字形会被撑到亚像素上，1x 屏看起来就是一圈灰边。系统标签
+            # 走 Core Text 的正常排版路径，和标题、状态行同一套渲染，锐利度一致。
             rects = self.tab_rects or []
-            items = self.tab_items or []
-
-            for (x, y, w, h), item in zip(rects, items):
-                text, selected, failed = item
-                if failed:
-                    color = NSColor.systemOrangeColor()
-                elif selected:
-                    color = NSColor.labelColor()
-                else:
-                    color = NSColor.tertiaryLabelColor()
-                font = NSFont.boldSystemFontOfSize_(12.5) if selected \
-                    else NSFont.systemFontOfSize_(12.5)
-
-                attrs = {
-                    AppKit.NSFontAttributeName: font,
-                    AppKit.NSForegroundColorAttributeName: color,
-                }
-                line = NSAttributedString.alloc().initWithString_attributes_(text, attrs)
-                size = line.size()
-                tx = x + (w - size.width) / 2.0
-                # 文字略微上移，给下方的选中线留位置
-                ty = y + (h - size.height) / 2.0 - 2.0
-                line.drawAtPoint_((tx, ty))
-
-                if selected:
-                    line_w = 16.0
-                    cx = x + w / 2.0                  # 与文字同一个中心
-                    NSColor.controlAccentColor().set()
-                    NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-                        NSMakeRect(cx - line_w / 2.0, y + h - 3.5, line_w, 3),
-                        1.5, 1.5).fill()
+            if 0 <= self.selected < len(rects):
+                x, y, w, h = rects[self.selected]
+                line_w = 16.0
+                cx = round(x + w / 2.0)               # 对齐到整点，避免线本身发虚
+                NSColor.controlAccentColor().set()
+                NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    NSMakeRect(cx - line_w / 2.0, y + h - 4, line_w, 3),
+                    1.5, 1.5).fill()
 
     class DashPanel(NSPanel):
         """无边框面板：能以 key window 身份接收点击，Esc 关闭。"""
@@ -473,6 +504,7 @@ def main():
             self._reload_timer = None
             self._watch_timer = None
             self._mouse_down = False
+            self._backing_scale = 1.0
             self.tab_buttons = []
 
             self.status_item = NSStatusBar.systemStatusBar() \
@@ -526,13 +558,12 @@ def main():
 
             view = PanelView.alloc().initWithFrame_(NSMakeRect(0, 0, POP_W, POP_H))
             view.tab_rects = []
-            view.tab_items = [(PAGE_LABEL[n], i == self.page_index, False)
-                              for i, n in enumerate(PAGE_ORDER)]
             view.selected = self.page_index
 
             self.title_label = label("Kindle 看板", NSMakeRect(PAD, 9, 120, 18), 13, bold=True)
             self.status_label = label("", NSMakeRect(POP_W - PAD - 250, 10, 250, 17),
-                                      11, align=1, color=NSColor.secondaryLabelColor())
+                                      11, align="right",
+                                      color=NSColor.secondaryLabelColor())
             view.addSubview_(self.title_label)
             view.addSubview_(self.status_label)
 
@@ -544,23 +575,35 @@ def main():
 
             self.empty_label = label("这一页还没有生成",
                                      NSMakeRect(PAD, HEAD_H + IMG_H // 2 - 10, IMG_W, 20),
-                                     13, align=2, color=NSColor.tertiaryLabelColor())
+                                     13, align="center",
+                                     color=NSColor.tertiaryLabelColor())
             self.empty_label.setHidden_(True)
             view.addSubview_(self.empty_label)
 
-            # 页签
+            # 页签：文字用系统标签（渲染与标题一致），按钮只负责点击
+            self.tab_labels = []
             for i, name in enumerate(PAGE_ORDER):
                 r = NSMakeRect(PAD + i * (TAB_W + 2), TAB_Y, TAB_W, TAB_H)
                 b = FirstMouseButton.alloc().initWithFrame_(r)
                 b.setBordered_(False)
                 b.setFocusRingType_(1)      # NSFocusRingTypeNone：不要系统焦点框
-                b.setTransparent_(True)     # 纯热区：文字由 PanelView 画
+                b.setTransparent_(True)
                 b.setTarget_(self)
                 b.setAction_("tabClicked:")
                 b.setTag_(i)
                 view.addSubview_(b)
                 self.tab_buttons.append(b)
                 view.tab_rects.append((r.origin.x, r.origin.y, r.size.width, r.size.height))
+
+                # 标签：整宽 + 居中，垂直位置取页签矩形的中心（整数坐标）
+                lh = TAB_LABEL_H
+                lab = label(PAGE_LABEL[name],
+                            NSMakeRect(r.origin.x, round(r.origin.y + (TAB_H - lh) / 2) - 2,
+                                       r.size.width, lh),
+                            TAB_FONT, align="center")
+                lab.setFocusRingType_(1)
+                view.addSubview_(lab)
+                self.tab_labels.append(lab)
 
             # 右下角两个图标按钮：重新读取 / 更多
             self.reload_button = self.make_icon_button(
@@ -626,11 +669,13 @@ def main():
                         f.origin.y <= mouse.y <= f.origin.y + f.size.height):
                     scr = s
                     break
+            self._backing_scale = float(scr.backingScaleFactor())
             vf = scr.visibleFrame()
-            x = mouse.x - POP_W / 2.0
-            x = max(vf.origin.x + 8, min(x, vf.origin.x + vf.size.width - POP_W - 8))
-            y = mouse.y - 6 - POP_H
-            y = max(y, vf.origin.y + 8)
+            # 取整：窗口落在半像素上时，里面所有文字都会被重采样成灰边
+            x = round(mouse.x - POP_W / 2.0)
+            x = max(round(vf.origin.x + 8), min(x, round(vf.origin.x + vf.size.width - POP_W - 8)))
+            y = round(mouse.y - 6 - POP_H)
+            y = max(round(vf.origin.y + 8), y)
 
             # 先激活 App 再上窗口：顺序反过来的话点击不会落到控件上
             app = NSApplication.sharedApplication()
@@ -640,6 +685,8 @@ def main():
                 pass
             self.panel.setFrame_display_(NSMakeRect(x, y, POP_W, POP_H), True)
             self.panel.makeKeyAndOrderFront_(None)
+            # 兜底：抢不到 App 激活时（accessory + 后台启动），至少保证窗口可见
+            self.panel.orderFrontRegardless()
             self.panel_open = True
             dbg("panel at %.0f,%.0f active=%s" % (
                 x, y, NSApplication.sharedApplication().isActive()))
@@ -681,10 +728,6 @@ def main():
             self.panel_open = False
             self.refresh()
 
-        def applicationDidResignActive_(self, _note):
-            if self.panel_open:
-                self.hide_panel("resign")
-
         # ── 刷新 ─────────────────────────────
         def tick_(self, _timer):
             self.refresh()
@@ -713,12 +756,20 @@ def main():
             name = PAGE_ORDER[self.page_index]
             self.status_label.setStringValue_(status_line(st, name))
 
-            # 页签状态交给 PanelView 绘制（失败页橙色，选中页加粗 + 下划线）
+            # 页签：选中项加粗 + 近黑，失败页橙色，其余浅灰；下划线由 PanelView 画
             fails = st.get("failed") or {}
-            self.content_view.tab_items = [
-                (PAGE_LABEL[page], i == self.page_index, page in fails)
-                for i, page in enumerate(PAGE_ORDER)
-            ]
+            for i, lab in enumerate(self.tab_labels):
+                page = PAGE_ORDER[i]
+                selected = (i == self.page_index)
+                if page in fails:
+                    color = NSColor.systemOrangeColor()
+                elif selected:
+                    color = NSColor.labelColor()
+                else:
+                    color = NSColor.tertiaryLabelColor()
+                lab.setTextColor_(color)
+                lab.setFont_(NSFont.boldSystemFontOfSize_(TAB_FONT) if selected
+                             else NSFont.systemFontOfSize_(TAB_FONT))
             self.content_view.selected = self.page_index
             self.content_view.setNeedsDisplay_(True)
 
@@ -737,7 +788,18 @@ def main():
             if not force and path == self._img_path and mtime == self._img_mtime:
                 return
             self._img_path, self._img_mtime = path, mtime
-            img = NSImage.alloc().initWithContentsOfFile_(path) if mtime else None
+
+            img = None
+            if mtime:
+                # 用面板实际所在屏幕的缩放，而不是 window.backingScaleFactor：
+                # 窗口先在主屏创建、随后移动到外接屏，后者会停在主屏的值上
+                scale = getattr(self, "_backing_scale", None) or \
+                    float(NSScreen.mainScreen().backingScaleFactor())
+                target = scaled_page_png(path, IMG_W, IMG_H, scale) or path
+                img = NSImage.alloc().initWithContentsOfFile_(target)
+                if img is not None:
+                    # 尺寸按点数声明，视图直接 1:1 画，不再经过第二次插值
+                    img.setSize_(NSMakeSize(IMG_W, IMG_H))
             self.image_view.setImage_(img)
             self.empty_label.setHidden_(img is not None)
 
