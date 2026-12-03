@@ -56,21 +56,49 @@ PAGE_LABEL = {
     "04-timeline.png": "时间线",
 }
 
-# ── 弹窗几何（页面是 1072×1348，按宽度等比缩放）───────────
-POP_W = 460
+# ── 弹窗几何 ────────────────────────────────────────────
+# 页面源图固定 1072×1348。面板宽度按「源图在目标屏上的物理像素」反推：
+#   2x 屏：1072/2 = 536pt → 正好 1072 设备像素，页面图 1:1 不经任何重采样
+#   1x 屏：1072pt 会超出 1440pt 屏宽，退到 432pt（0.4 倍，Lanczos 预缩）
+# 这样竖屏（Retina）上每个字形都落在真实像素格上，不会因为缩放发糊。
+PAGE_W, PAGE_H = 1072, 1348
 PAD = 14
-IMG_W = POP_W - PAD * 2                    # 432
-IMG_H = round(IMG_W * 1348 / 1072)         # 543
 HEAD_H = 36
 FOOT_H = 48
-FOOT_Y = HEAD_H + IMG_H
-POP_H = FOOT_Y + FOOT_H                    # 627
 TAB_W, TAB_H = 64, 30
 TAB_FONT = 13          # 与标题同号：1x 屏上 12pt 中文笔画会糊
 TAB_LABEL_H = 18
-TAB_Y = FOOT_Y + (FOOT_H - TAB_H) // 2
 ICON = 26
-ICON_Y = FOOT_Y + (FOOT_H - ICON) // 2
+
+
+class Geo(object):
+    """一次布局的全部尺寸；按屏幕缩放生成，随屏幕切换重建面板。"""
+
+    def __init__(self, scale, max_h=None):
+        self.scale = 1.0 if scale < 1.5 else 2.0
+        if self.scale >= 2.0:
+            self.IMG_W = PAGE_W // 2                    # 536 → 1072 设备像素
+        else:
+            self.IMG_W = 432
+        # 屏幕太矮时按高度回缩，避免面板顶出屏幕
+        if max_h:
+            room = max_h - HEAD_H - FOOT_H - 8
+            if room > 200:
+                by_h = int(room * PAGE_W / float(PAGE_H))
+                self.IMG_W = min(self.IMG_W, by_h)
+        self.IMG_H = int(round(self.IMG_W * PAGE_H / float(PAGE_W)))
+        self.POP_W = self.IMG_W + PAD * 2
+        self.FOOT_Y = HEAD_H + self.IMG_H
+        self.POP_H = self.FOOT_Y + FOOT_H
+        self.TAB_Y = self.FOOT_Y + (FOOT_H - TAB_H) // 2
+        self.ICON_Y = self.FOOT_Y + (FOOT_H - ICON) // 2
+
+    def key(self):
+        return (self.IMG_W, self.IMG_H)
+
+
+# 默认几何：主屏（启动时）
+GEO = Geo(1.0)
 
 # ── 状态采集（纯本地，无副作用）──────────────────────────
 
@@ -299,10 +327,10 @@ CACHE_DIR = os.path.join(BASE, ".menubar-cache")
 def scaled_page_png(path, w_pt, h_pt, scale):
     """把 1072×1348 的页面图按显示尺寸做一次 Lanczos 缩放，返回可 1:1 绘制的路径。
 
-    为什么需要：面板宽 432pt，页面图 1072px，直接交给 NSImageView 会由视图层
-    做插值（内核不可控，中文笔画容易糊成一团）。这里先用 Pillow 精确缩到
-    设备像素尺寸（432×543 @1x、864×1086 @2x），视图拿到的是像素级 1:1，
-    再不做任何重采样，屏幕上的字才和 Kindle 上一致清晰。
+    为什么需要：页面图 1072px 直接交给 NSImageView 缩放时，插值内核不可控，
+    中文笔画容易糊成一团。这里先用 Pillow 精确缩到目标设备像素尺寸
+    （1x 屏 432×543；2x 屏 536×674pt = 1072×1348px，与源图完全一致、直接复用原图），
+    视图拿到的永远是像素级 1:1，不再有任何重采样。
 
     返回 None 表示缩放失败（缺 Pillow 等），调用方回落到原图。
     """
@@ -313,6 +341,9 @@ def scaled_page_png(path, w_pt, h_pt, scale):
     tw, th = max(1, int(round(w_pt * scale))), max(1, int(round(h_pt * scale)))
     try:
         stamp = int(os.path.getmtime(path))
+        with Image.open(path) as im:
+            if im.size == (tw, th):
+                return path          # 已经是目标像素尺寸：连一次拷贝都不做
     except OSError:
         return None
     out = os.path.join(CACHE_DIR, "%s-%dx%d-%d.png" % (
@@ -439,6 +470,7 @@ def main():
 
         tab_rects = None
         selected = 0
+        geo = None
 
         def isFlipped(self):
             return True                      # 坐标从左上角算，写布局更直观
@@ -455,13 +487,15 @@ def main():
             card.setLineWidth_(1.0)
             card.stroke()
 
+            g = self.geo or GEO
+
             # 图片周围一圈细边，浅色背景下不至于糊在一起
             NSColor.separatorColor().set()
             NSBezierPath.strokeRect_(NSMakeRect(PAD - 0.5, HEAD_H - 0.5,
-                                                IMG_W + 1, IMG_H + 1))
+                                                g.IMG_W + 1, g.IMG_H + 1))
 
             # 页脚分隔线（两端各让 1px，避开圆角）
-            NSBezierPath.fillRect_(NSMakeRect(1, FOOT_Y, POP_W - 2, 1))
+            NSBezierPath.fillRect_(NSMakeRect(1, g.FOOT_Y, g.POP_W - 2, 1))
 
             # 页签只在这里画选中线；文字是 NSTextField（见 build_panel）。
             #
@@ -500,12 +534,14 @@ def main():
             self._last_title = None
             self._img_path = None
             self._img_mtime = None
+            self._img_scale = None
             self._pending_reloads = 0
             self._reload_timer = None
             self._watch_timer = None
             self._mouse_down = False
             self._backing_scale = 1.0
             self.tab_buttons = []
+            self.tab_labels = []
 
             self.status_item = NSStatusBar.systemStatusBar() \
                 .statusItemWithLength_(NSVariableStatusItemLength)
@@ -535,7 +571,16 @@ def main():
             self.show_panel()
 
         # ── 面板构建 ──────────────────────────
-        def build_panel(self):
+        def build_panel(self, geo=None):
+            g = geo or GEO
+            old = getattr(self, "panel", None)
+            if old is not None:
+                try:
+                    old.orderOut_(None)
+                    old.close()
+                except Exception:
+                    pass
+            self._img_mtime = None       # 几何变了，必须按新尺寸重新解码
             # 不用 NSPopover：它的位置取决于状态项窗口的 frame 缓存，
             # 而按钮标题每刷新一次就会让缓存失效，弹窗会飘到屏幕角落
             # （本项目两次踩到同一类问题）。改成自己算位置的自绘面板，
@@ -545,7 +590,7 @@ def main():
             # 让窗口前置、不会把点击交给按钮，等于每次都要点两下。
             mask = NSWindowStyleMaskBorderless
             panel = DashPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-                NSMakeRect(0, 0, POP_W, POP_H), mask, NSBackingStoreBuffered, False)
+                NSMakeRect(0, 0, g.POP_W, g.POP_H), mask, NSBackingStoreBuffered, False)
             panel.app = self
             panel.setOpaque_(False)
             panel.setBackgroundColor_(NSColor.clearColor())
@@ -556,25 +601,27 @@ def main():
                 int(getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1))
                 | int(getattr(AppKit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8)))
 
-            view = PanelView.alloc().initWithFrame_(NSMakeRect(0, 0, POP_W, POP_H))
+            view = PanelView.alloc().initWithFrame_(NSMakeRect(0, 0, g.POP_W, g.POP_H))
             view.tab_rects = []
             view.selected = self.page_index
+            view.geo = g
 
             self.title_label = label("Kindle 看板", NSMakeRect(PAD, 9, 120, 18), 13, bold=True)
-            self.status_label = label("", NSMakeRect(POP_W - PAD - 250, 10, 250, 17),
+            self.status_label = label("", NSMakeRect(g.POP_W - PAD - 250, 10, 250, 17),
                                       11, align="right",
                                       color=NSColor.secondaryLabelColor())
             view.addSubview_(self.title_label)
             view.addSubview_(self.status_label)
 
             self.image_view = NSImageView.alloc().initWithFrame_(
-                NSMakeRect(PAD, HEAD_H, IMG_W, IMG_H))
+                NSMakeRect(PAD, HEAD_H, g.IMG_W, g.IMG_H))
             self.image_view.setImageScaling_(
                 int(getattr(AppKit, "NSImageScaleProportionallyUpOrDown", 3)))
             view.addSubview_(self.image_view)
 
             self.empty_label = label("这一页还没有生成",
-                                     NSMakeRect(PAD, HEAD_H + IMG_H // 2 - 10, IMG_W, 20),
+                                     NSMakeRect(PAD, HEAD_H + g.IMG_H // 2 - 10,
+                                                g.IMG_W, 20),
                                      13, align="center",
                                      color=NSColor.tertiaryLabelColor())
             self.empty_label.setHidden_(True)
@@ -583,7 +630,7 @@ def main():
             # 页签：文字用系统标签（渲染与标题一致），按钮只负责点击
             self.tab_labels = []
             for i, name in enumerate(PAGE_ORDER):
-                r = NSMakeRect(PAD + i * (TAB_W + 2), TAB_Y, TAB_W, TAB_H)
+                r = NSMakeRect(PAD + i * (TAB_W + 2), g.TAB_Y, TAB_W, TAB_H)
                 b = FirstMouseButton.alloc().initWithFrame_(r)
                 b.setBordered_(False)
                 b.setFocusRingType_(1)      # NSFocusRingTypeNone：不要系统焦点框
@@ -607,16 +654,18 @@ def main():
 
             # 右下角两个图标按钮：重新读取 / 更多
             self.reload_button = self.make_icon_button(
-                "arrow.clockwise", NSMakeRect(POP_W - PAD - ICON * 2 - 6, ICON_Y, ICON, ICON),
+                "arrow.clockwise",
+                NSMakeRect(g.POP_W - PAD - ICON * 2 - 6, g.ICON_Y, ICON, ICON),
                 "actReload:")
             self.more_button = self.make_icon_button(
-                "ellipsis", NSMakeRect(POP_W - PAD - ICON, ICON_Y, ICON, ICON), "actMore:")
+                "ellipsis", NSMakeRect(g.POP_W - PAD - ICON, g.ICON_Y, ICON, ICON), "actMore:")
             view.addSubview_(self.reload_button)
             view.addSubview_(self.more_button)
 
             panel.setContentView_(view)
             self.panel = panel
             self.content_view = view
+            self.geo = g
 
         def make_icon_button(self, symbol, rect, action):
             b = FirstMouseButton.alloc().initWithFrame_(rect)
@@ -648,10 +697,6 @@ def main():
                 self.show_panel()
 
         def show_panel(self):
-            self.refresh()
-            self.refresh()
-            self.update_popover(force_image=True)
-
             mouse = NSEvent.mouseLocation()          # 全局坐标，左下角原点
             # 排障用的虚拟锚点：MENUBAR_SELFTEST_AT="x,y"（全局坐标，
             # 与 NSEvent.mouseLocation 同一坐标系），用于无人点击时核对位置
@@ -669,8 +714,22 @@ def main():
                         f.origin.y <= mouse.y <= f.origin.y + f.size.height):
                     scr = s
                     break
+            # 缩放因子必须在「生成缩略图之前」确定：缩略图按设备像素生成，
+            # 用错屏幕的 scale 会得到「1x 图在 2x 屏上被放大 2 倍」——正是发虚的原因。
             self._backing_scale = float(scr.backingScaleFactor())
+
+            # 几何随屏幕重建：2x 屏用 536pt 让页面图 1:1 落在 1072 设备像素上，
+            # 1x 屏用 432pt。尺寸变化必须重建视图，否则子视图还按旧几何摆放。
+            g = Geo(self._backing_scale, max_h=scr.visibleFrame().size.height)
+            if (self.content_view.geo is None
+                    or self.content_view.geo.key() != g.key()):
+                self.build_panel(g)
+
+            self.refresh()
+            self.update_popover(force_image=True)
+
             vf = scr.visibleFrame()
+            POP_W, POP_H = g.POP_W, g.POP_H
             # 取整：窗口落在半像素上时，里面所有文字都会被重采样成灰边
             x = round(mouse.x - POP_W / 2.0)
             x = max(round(vf.origin.x + 8), min(x, round(vf.origin.x + vf.size.width - POP_W - 8)))
@@ -688,8 +747,9 @@ def main():
             # 兜底：抢不到 App 激活时（accessory + 后台启动），至少保证窗口可见
             self.panel.orderFrontRegardless()
             self.panel_open = True
-            dbg("panel at %.0f,%.0f active=%s" % (
-                x, y, NSApplication.sharedApplication().isActive()))
+            dbg("panel xy=%.0f,%.0f screen=%.0fx%.0f scale=%.1f" % (
+                x, y, scr.frame().size.width, scr.frame().size.height,
+                self._backing_scale))
             self.start_outside_watch()
 
         # ── 点击面板外关闭 ────────────────────
@@ -697,6 +757,9 @@ def main():
         # 所以不依赖 applicationDidResignActive，改为轻量轮询鼠标按键：
         # 只在面板打开期间每 150ms 查一次，按下时指针在面板外就收起。
         def start_outside_watch(self):
+            # MENUBAR_KEEP_OPEN=1 时不自动收起：仅供截图/验收使用
+            if os.environ.get("MENUBAR_KEEP_OPEN") == "1":
+                return
             if self._watch_timer is None:
                 self._mouse_down = False
                 self._watch_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
@@ -722,6 +785,7 @@ def main():
             self._mouse_down = down
 
         def hide_panel(self, why="?"):
+            dbg("hide_panel reason=%s" % why)
             self.stop_outside_watch()
             if self.panel.isVisible():
                 self.panel.orderOut_(None)
@@ -730,6 +794,13 @@ def main():
 
         # ── 刷新 ─────────────────────────────
         def tick_(self, _timer):
+            if self.panel_open:
+                scr = self.panel.screen()
+                if scr is not None:
+                    sc = float(scr.backingScaleFactor())
+                    if sc != getattr(self, "_backing_scale", None):
+                        self._backing_scale = sc
+                        self.update_popover(force_image=True)
             self.refresh()
 
         def refresh(self):
@@ -778,28 +849,33 @@ def main():
             self.reload_image(force=force_image)
 
         def reload_image(self, force=False):
-            """页面 PNG 变了才重新解码：开着时每 30 秒 stat 一次，开销可忽略。"""
+            """页面 PNG 或缩放因子变了才重新解码（每 30 秒 stat 一次，开销可忽略）。"""
             name = PAGE_ORDER[self.page_index]
             path = os.path.join(PAGES_DIR, name)
             try:
                 mtime = os.path.getmtime(path)
             except OSError:
                 mtime = None
-            if not force and path == self._img_path and mtime == self._img_mtime:
+
+            # 用面板实际所在屏幕的缩放，而不是 window.backingScaleFactor：
+            # 窗口先在另一块屏创建、随后移过来时，后者会停在旧值上。
+            scale = getattr(self, "_backing_scale", None) or \
+                float(NSScreen.mainScreen().backingScaleFactor())
+
+            # scale 必须参与判断：否则从 1x 屏换到 2x 屏会继续复用 1x 缩略图
+            if (not force and path == self._img_path
+                    and mtime == self._img_mtime and scale == self._img_scale):
                 return
-            self._img_path, self._img_mtime = path, mtime
+            self._img_path, self._img_mtime, self._img_scale = path, mtime, scale
 
             img = None
             if mtime:
-                # 用面板实际所在屏幕的缩放，而不是 window.backingScaleFactor：
-                # 窗口先在主屏创建、随后移动到外接屏，后者会停在主屏的值上
-                scale = getattr(self, "_backing_scale", None) or \
-                    float(NSScreen.mainScreen().backingScaleFactor())
-                target = scaled_page_png(path, IMG_W, IMG_H, scale) or path
+                g = getattr(self, "geo", GEO)
+                target = scaled_page_png(path, g.IMG_W, g.IMG_H, scale) or path
                 img = NSImage.alloc().initWithContentsOfFile_(target)
                 if img is not None:
-                    # 尺寸按点数声明，视图直接 1:1 画，不再经过第二次插值
-                    img.setSize_(NSMakeSize(IMG_W, IMG_H))
+                    # 尺寸按点数声明，视图 1:1 画，不再经过第二次插值
+                    img.setSize_(NSMakeSize(g.IMG_W, g.IMG_H))
             self.image_view.setImage_(img)
             self.empty_label.setHidden_(img is not None)
 
