@@ -596,6 +596,9 @@ def main():
             panel.setBackgroundColor_(NSColor.clearColor())
             panel.setHasShadow_(True)
             panel.setMovable_(False)
+            # NSPanel 默认 hidesOnDeactivate=YES：accessory app 抢不到激活时
+            # 面板会被系统藏起来，表现为「点不动」。必须显式关掉。
+            panel.setHidesOnDeactivate_(False)
             panel.setLevel_(int(getattr(AppKit, "NSStatusWindowLevel", 25)))
             panel.setCollectionBehavior_(
                 int(getattr(AppKit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1))
@@ -627,22 +630,19 @@ def main():
             self.empty_label.setHidden_(True)
             view.addSubview_(self.empty_label)
 
-            # 页签：文字用系统标签（渲染与标题一致），按钮只负责点击
+            # 页签：先放文字标签，再把透明按钮盖在上面。
+            #
+            # z 序很关键：NSTextField 虽然不可编辑/不可选，仍然会吃掉 hitTest，
+            # 点上去落不到下面的按钮（实测 hitTest 返回 NSTextField，页签点不动）。
+            # 反过来放——按钮在上层且透明（不画任何东西），标签在下面照常显示，
+            # 点击就稳定落在按钮上。
             self.tab_labels = []
-            for i, name in enumerate(PAGE_ORDER):
-                r = NSMakeRect(PAD + i * (TAB_W + 2), g.TAB_Y, TAB_W, TAB_H)
-                b = FirstMouseButton.alloc().initWithFrame_(r)
-                b.setBordered_(False)
-                b.setFocusRingType_(1)      # NSFocusRingTypeNone：不要系统焦点框
-                b.setTransparent_(True)
-                b.setTarget_(self)
-                b.setAction_("tabClicked:")
-                b.setTag_(i)
-                view.addSubview_(b)
-                self.tab_buttons.append(b)
-                view.tab_rects.append((r.origin.x, r.origin.y, r.size.width, r.size.height))
+            self.tab_buttons = []
+            rects = [NSMakeRect(PAD + i * (TAB_W + 2), g.TAB_Y, TAB_W, TAB_H)
+                     for i in range(len(PAGE_ORDER))]
 
-                # 标签：整宽 + 居中，垂直位置取页签矩形的中心（整数坐标）
+            for i, name in enumerate(PAGE_ORDER):
+                r = rects[i]
                 lh = TAB_LABEL_H
                 lab = label(PAGE_LABEL[name],
                             NSMakeRect(r.origin.x, round(r.origin.y + (TAB_H - lh) / 2) - 2,
@@ -651,6 +651,19 @@ def main():
                 lab.setFocusRingType_(1)
                 view.addSubview_(lab)
                 self.tab_labels.append(lab)
+
+            for i, name in enumerate(PAGE_ORDER):
+                r = rects[i]
+                b = FirstMouseButton.alloc().initWithFrame_(r)
+                b.setBordered_(False)
+                b.setFocusRingType_(1)      # NSFocusRingTypeNone：不要系统焦点框
+                b.setTransparent_(True)     # 只做热区，不画任何东西
+                b.setTarget_(self)
+                b.setAction_("tabClicked:")
+                b.setTag_(i)
+                view.addSubview_(b)         # 最后添加 → 位于标签之上
+                self.tab_buttons.append(b)
+                view.tab_rects.append((r.origin.x, r.origin.y, r.size.width, r.size.height))
 
             # 右下角两个图标按钮：重新读取 / 更多
             self.reload_button = self.make_icon_button(
@@ -746,7 +759,14 @@ def main():
             self.panel.makeKeyAndOrderFront_(None)
             # 兜底：抢不到 App 激活时（accessory + 后台启动），至少保证窗口可见
             self.panel.orderFrontRegardless()
+            try:
+                self.panel.makeKeyWindow()
+            except Exception:
+                pass
             self.panel_open = True
+            if os.environ.get("MB_CLICKTEST"):
+                NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                    1.0, self, "clickTest:", None, False)
             dbg("panel xy=%.0f,%.0f screen=%.0fx%.0f scale=%.1f" % (
                 x, y, scr.frame().size.width, scr.frame().size.height,
                 self._backing_scale))
@@ -783,6 +803,30 @@ def main():
                 if not inside:
                     self.hide_panel("outside")
             self._mouse_down = down
+
+        def clickTest_(self, _t=None):
+            """模拟一次真实点击（走 sendEvent → hitTest → 按钮 action）。
+
+            W1 传的是窗口坐标：hitTest 收的是父视图坐标系的点，
+            直接喂视图坐标会得到错误结论（我第一版就这么误判过）。
+            """
+            try:
+                idx = int(os.environ.get("MB_CLICKTEST", "2"))
+            except ValueError:
+                return
+            dbg("clickTest start idx=%d" % idx)
+            pt = self.content_view.tab_rects[idx]
+            view_pt = (pt[0] + pt[2] / 2.0, pt[1] + pt[3] / 2.0)
+            win = self.panel
+            # 视图 → 窗口坐标（窗口未翻转，这里转换后 y 会变成自下而上）
+            loc = self.content_view.convertPoint_toView_(view_pt, None)
+            before = self.page_index
+            for etype in (1, 2):        # LeftMouseDown / LeftMouseUp
+                ev = AppKit.NSEvent.mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_(
+                    etype, loc, 0, 0.0, win.windowNumber(), None, 0, 1, 1.0)
+                NSApplication.sharedApplication().sendEvent_(ev)
+            dbg("clickTest idx=%d loc=%s before=%d after=%d"
+                % (idx, loc, before, self.page_index))
 
         def hide_panel(self, why="?"):
             dbg("hide_panel reason=%s" % why)
@@ -882,6 +926,7 @@ def main():
         # ── 交互 ─────────────────────────────
         def tabClicked_(self, sender):
             idx = int(sender.tag())
+            dbg("tabClicked idx=%d" % idx)
             if 0 <= idx < len(PAGE_ORDER):
                 self.page_index = idx
                 self.update_popover(force_image=True)
